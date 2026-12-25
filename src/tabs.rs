@@ -22,10 +22,12 @@ pub enum Tab {
     Autostart,
     Locks,
     History,
+    Network,
 }
 
-pub const TABS: [(Tab, Text); 4] = [
+pub const TABS: [(Tab, Text); 5] = [
     (Tab::Processes, Text("Процессы", "Processes")),
+    (Tab::Network, Text("Сеть", "Network")),
     (Tab::Autostart, Text("Автозагрузка", "Startup")),
     (Tab::Locks, Text("Кто держит файл", "Locked files")),
     (Tab::History, Text("История", "History")),
@@ -71,10 +73,11 @@ impl App {
             true => tr("Программа запущена от имени администратора", "Running as administrator"),
             false => tr(
                 "Перезапустить от имени администратора. Можно будет завершать больше системных \
-                 процессов и отключать автозагрузку для всех пользователей. Перетаскивание \
+                 процессов, видеть обмен по сети у каждой программы и отключать автозагрузку для \
+                 всех пользователей. Перетаскивание \
                  файлов в окно работать не будет.",
-                "Restart as administrator. You will be able to end more system processes and turn \
-                 off startup items for all users. Dragging files into the window will not work.",
+                "Restart as administrator. You will be able to end more system processes, see \
+                 network use of each program and turn off startup items for all users. Dragging files into the window will not work.",
             ),
         };
         let response = title::admin_tool(ui, rect, hint, self.is_admin, waiting);
@@ -101,6 +104,10 @@ impl App {
         self.message = None;
         if tab == Tab::Autostart {
             self.ask_autostart(ctx, None);
+        }
+        if tab == Tab::Network {
+            self.network.only = None;
+            self.network.refresh();
         }
     }
 

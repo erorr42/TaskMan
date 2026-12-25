@@ -15,12 +15,12 @@ use crate::sys::Snapshot;
 pub const SPAN: usize = 60;
 const HEIGHT: f32 = 86.0;
 /// График сети не увеличивает мелкий фоновый обмен до целой горы.
-const MIN_SPEED: f32 = 100.0 * 1024.0;
+pub const MIN_SPEED: f32 = 100.0 * 1024.0;
 
 pub const CPU: Color32 = Color32::from_rgb(56, 142, 222);
 pub const MEMORY: Color32 = Color32::from_rgb(160, 98, 210);
 pub const DISK: Color32 = Color32::from_rgb(70, 168, 86);
-const NET: Color32 = Color32::from_rgb(206, 146, 36);
+pub const NET: Color32 = Color32::from_rgb(206, 146, 36);
 pub const GPU: Color32 = Color32::from_rgb(222, 88, 146);
 
 /// Пауза между кадрами, пока графики просто ползут. Они сдвигаются на несколько пикселей
@@ -113,6 +113,10 @@ impl Graphs {
                 opened: None,
             };
             let detail = say!("потоков: {threads}", "threads: {threads}");
+            let detail = match load.cpu_clock {
+                Some(hz) => format!("{}, {detail}", clock(hz)),
+                None => detail,
+            };
             let cpu = Graph { opened: Some(self.show_cores), ..graph(tr("Процессор", "Processor"), CPU, &self.cpu) };
             toggled = cpu.show(&mut c[0], &percent(s.cpu), &detail);
 
@@ -134,9 +138,14 @@ impl Graphs {
             net.show(&mut c[3], &value, &detail);
 
             let value = load.gpu.map_or_else(dash, |g| percent(g.busy));
-            let detail = load.gpu.map_or_else(missing, |g| match g.memory_total {
-                0 => tr("без своей памяти", "no memory of its own").into(),
-                total => say!("память {}", "memory {}", of(g.memory_used, total)),
+            let detail = load.gpu.map_or_else(missing, |g| {
+                let sensors = [g.temperature.map(|t| format!("{t:.0} °C")), g.clock.map(clock)];
+                let memory = match g.memory_total {
+                    0 => tr("без своей памяти", "no memory of its own").into(),
+                    total => say!("память {}", "memory {}", of(g.memory_used, total)),
+                };
+                let parts: Vec<String> = sensors.into_iter().flatten().chain([memory]).collect();
+                parts.join(", ")
             });
             graph(tr("Видеокарта", "Graphics"), GPU, &self.gpu).show(&mut c[4], &value, &detail);
         });
@@ -340,7 +349,7 @@ fn push(history: &mut History, value: f32) {
 }
 
 /// Ближайшее сверху круглое число: 1, 2 или 5 с нулями, в КБ/с или МБ/с.
-fn scale(speed: f32) -> f32 {
+pub fn scale(speed: f32) -> f32 {
     let unit = if speed > 1000.0 * 1024.0 { 1024.0 * 1024.0 } else { 1024.0 };
     let value = speed / unit;
     let power = 10f32.powf(value.log10().floor());
@@ -355,6 +364,14 @@ pub fn mem_percent(s: &Snapshot) -> f32 {
 fn of(used: u64, total: u64) -> String {
     let gib = |bytes: u64| bytes as f64 / 1024.0 / 1024.0 / 1024.0;
     say!("{:.1} из {:.1} ГБ", "{:.1} of {:.1} GB", gib(used), gib(total))
+}
+
+/// Частота процессора или видеокарты.
+fn clock(hz: f64) -> String {
+    match hz {
+        1e9.. => say!("{:.1} ГГц", "{:.1} GHz", hz / 1e9),
+        _ => say!("{:.0} МГц", "{:.0} MHz", hz / 1e6),
+    }
 }
 
 /// Две скорости в общих единицах, чтобы их было легко сравнить.

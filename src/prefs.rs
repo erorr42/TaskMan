@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::lang;
 use crate::model::{Mode, SortBy};
 
-pub const MIN_SIZE: [f64; 2] = [760.0, 400.0];
+pub const MIN_SIZE: [f64; 2] = [790.0, 400.0];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
@@ -50,7 +50,7 @@ impl Default for Prefs {
 }
 
 /// В том порядке, в каком столбцы стоят в таблице.
-const SORTS: [(SortBy, &str); 13] = [
+const SORTS: [(SortBy, &str); 16] = [
     (SortBy::Name, "name"),
     (SortBy::Status, "status"),
     (SortBy::Publisher, "publisher"),
@@ -60,9 +60,12 @@ const SORTS: [(SortBy, &str); 13] = [
     (SortBy::Cpu, "cpu"),
     (SortBy::Memory, "memory"),
     (SortBy::Io, "io"),
+    (SortBy::NetDown, "net_down"),
+    (SortBy::NetUp, "net_up"),
     (SortBy::Gpu, "gpu"),
     (SortBy::Threads, "threads"),
     (SortBy::Handles, "handles"),
+    (SortBy::Signature, "signature"),
     (SortBy::Command, "command"),
 ];
 const MODES: [(Mode, &str); 3] =

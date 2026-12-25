@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::lang::{Text, say, tr};
 use crate::load::Load;
+use crate::sign::Origin;
 
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessorPerformanceInformation,
@@ -92,6 +93,10 @@ pub struct Process {
     pub status: Status,
     /// Загрузка видеокарты, 0..100; `None`, если Windows её не показывает.
     pub gpu: Option<f32>,
+    /// Приём и отдача по сети, байт/с; `None` без прав администратора.
+    pub net: Option<[f64; 2]>,
+    /// `None`, пока файл не проверен.
+    pub origin: Option<Origin>,
     pub publisher: Arc<str>,
     pub user: Arc<str>,
     pub command: Arc<str>,
@@ -516,7 +521,7 @@ fn is_part_of_windows(path: &str) -> bool {
 /// Останавливает все потоки процесса или пускает их дальше. Память процесса остаётся как была.
 pub fn set_frozen(key: ProcKey, frozen: bool) -> Result<(), String> {
     if key.pid == std::process::id() {
-        let text = tr("диспетчер не может заморозить сам себя", "this program cannot freeze itself");
+        let text = tr("TaskMan не может заморозить сам себя", "TaskMan cannot freeze itself");
         return Err(text.into());
     }
     let handle = Handle::open(key, PROCESS_SUSPEND_RESUME)?;
@@ -729,7 +734,15 @@ pub mod tests {
 
     #[test]
     fn freezes_and_wakes_process() {
-        let mut child = Command::new("ping").args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
+        let mut child = Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Пока процесс только запускается, Windows ещё добавляет ему потоки, и они
+        // не остановлены. Первые байты вывода значат, что запуск закончен.
+        let mut output = child.stdout.take().unwrap();
+        std::io::Read::read_exact(&mut output, &mut [0; 8]).unwrap();
         let find_child = || {
             let snapshot = Collector::new().sample().unwrap();
             find(&snapshot, child.id()).cloned().unwrap()

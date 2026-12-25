@@ -13,15 +13,18 @@ mod locks;
 mod model;
 mod motion;
 mod names;
+mod network;
 mod prefs;
 mod raster;
 mod shell;
 mod shortcut;
+mod sign;
 mod store;
 mod sys;
 mod tabs;
 mod tasks;
 mod title;
+mod traffic;
 mod tray;
 mod window;
 
@@ -49,18 +52,22 @@ use load::Meter;
 use model::{Mode, Rows, SortBy, View};
 use motion::{Motion, fade};
 use names::Names;
+use network::Network;
 use prefs::Prefs;
+use sign::Origins;
 use sys::{Collector, ProcKey, Process, Snapshot, Status};
 use tabs::Tab;
+use traffic::Traffic;
 use tray::Tray;
 
 const INTERVAL: Duration = Duration::from_secs(1);
 const ACCENT: Color32 = Color32::from_rgb(56, 142, 222);
 const HEAT_COLOR: Color32 = Color32::from_rgb(240, 130, 20);
 const OPEN_LOCATION: Text = Text("Открыть расположение файла", "Open file location");
+const CONNECTIONS: Text = Text("Подключения", "Connections");
 const KILL_COLOR: Color32 = Color32::from_rgb(190, 50, 50);
 
-const COLUMNS: [(SortBy, Text); 13] = [
+const COLUMNS: [(SortBy, Text); 16] = [
     (SortBy::Name, Text("Имя", "Name")),
     (SortBy::Status, Text("Состояние", "Status")),
     (SortBy::Publisher, Text("Издатель", "Publisher")),
@@ -70,9 +77,12 @@ const COLUMNS: [(SortBy, Text); 13] = [
     (SortBy::Cpu, Text("ЦП", "CPU")),
     (SortBy::Memory, Text("Память", "Memory")),
     (SortBy::Io, Text("Чтение/запись", "Read/write")),
+    (SortBy::NetDown, Text("Приём", "Download")),
+    (SortBy::NetUp, Text("Отдача", "Upload")),
     (SortBy::Gpu, Text("GPU", "GPU")),
     (SortBy::Threads, Text("Потоки", "Threads")),
     (SortBy::Handles, Text("Дескрипторы", "Handles")),
+    (SortBy::Signature, Text("Подпись", "Signature")),
     (SortBy::Command, Text("Командная строка", "Command line")),
 ];
 /// Уже этого столбец с именем не бывает: дальше таблица прокручивается вбок.
@@ -92,23 +102,25 @@ fn width(column: SortBy) -> f32 {
         SortBy::Cpu => 65.0,
         SortBy::Memory => 95.0,
         SortBy::Io => 120.0,
+        SortBy::NetDown | SortBy::NetUp => 95.0,
         SortBy::Gpu => 65.0,
         SortBy::Threads => 70.0,
         SortBy::Handles => 110.0,
+        SortBy::Signature => 210.0,
         SortBy::Command => 360.0,
     }
 }
 
 /// Столбцы с текстом выравниваются влево, с числами — вправо.
 fn is_text(column: SortBy) -> bool {
-    use SortBy::{Command, File, Name, Publisher, Status, User};
-    matches!(column, Name | Status | Publisher | File | User | Command)
+    use SortBy::{Command, File, Name, Publisher, Signature, Status, User};
+    matches!(column, Name | Status | Publisher | File | User | Signature | Command)
 }
 
 fn window_title(is_admin: bool) -> &'static str {
     match is_admin {
-        true => tr("Диспетчер процессов (администратор)", "Process Manager (administrator)"),
-        false => tr("Диспетчер процессов", "Process Manager"),
+        true => tr("TaskMan (администратор)", "TaskMan (administrator)"),
+        false => "TaskMan",
     }
 }
 
@@ -147,6 +159,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     if let Some(tray) = tray.get() {
         tray.remove();
     }
+    traffic::stop();
     if let Some(file) = &file {
         // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
         let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
@@ -212,6 +225,7 @@ fn collect(
     ctx.request_repaint();
     // Уже после первого списка: открытие окна счётчики не задерживают.
     let mut meter = Meter::new();
+    let mut traffic = Traffic::start().ok();
     let mut wait = Duration::from_millis(250);
     loop {
         match wake.recv_timeout(wait) {
@@ -224,6 +238,9 @@ fn collect(
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
             meter.gpu_by_process(&mut snapshot.processes);
+            if let Some(traffic) = &mut traffic {
+                traffic.split(&mut snapshot.processes);
+            }
             if shared.want_hung.load(Ordering::Relaxed) {
                 let hung = sys::hung_processes();
                 for p in snapshot.processes.iter_mut().filter(|p| hung.contains(&p.key.pid)) {
@@ -282,6 +299,8 @@ enum Action {
     /// Перейти к списку процессов и найти там программу.
     FindProgram(String),
     Details(ProcKey),
+    /// Показать, что эти процессы делают в сети.
+    Connections(String, Vec<ProcKey>),
     Priority(ProcKey, u32, &'static str),
     Toggle(ProcKey),
     ToggleGroup(Arc<str>),
@@ -328,6 +347,8 @@ struct App {
     message: Option<(bool, String)>,
     icons: Icons,
     names: Names,
+    origins: Origins,
+    network: Network,
     /// Ошибки из фоновых потоков.
     errors: (Sender<String>, Receiver<String>),
     /// Программа запущена с правами администратора.
@@ -399,6 +420,8 @@ impl App {
             message: None,
             icons: Icons::default(),
             names: Names::default(),
+            origins: Origins::default(),
+            network: Network::default(),
             errors: channel(),
             is_admin: false,
             restarting: Arc::default(),
@@ -437,11 +460,15 @@ impl App {
     }
 
     /// Набор столбцов изменился: данные для новых нужны сразу, а не через секунду.
-    fn want_columns(&mut self) {
+    fn want_columns(&mut self, ctx: &egui::Context) {
         if !self.mark_wanted() && self.columns.contains(&SortBy::Status) {
             let _ = self.wake.send(());
         }
         self.names.update(&self.snapshot.processes, self.shows_launches());
+        let wanted = self.columns.contains(&SortBy::Signature);
+        self.origins.update(ctx, &self.snapshot.processes, wanted);
+        self.origins.apply(&mut self.snapshot.processes);
+        self.dirty = true;
     }
 
     fn prefs(&self, size: [f64; 2]) -> Prefs {
@@ -460,7 +487,7 @@ impl App {
         }
     }
 
-    fn receive(&mut self) {
+    fn receive(&mut self, ctx: &egui::Context) {
         // Снимок занимает единицы миллисекунд; предел нужен, чтобы окно открылось в любом случае.
         if std::mem::take(&mut self.await_first) {
             self.samples.wait(Duration::from_millis(100));
@@ -479,7 +506,13 @@ impl App {
                     let launches = self.shows_launches();
                     self.names.update(&snapshot.processes, launches);
                     self.names.apply(&mut snapshot.processes);
+                    let wanted = self.columns.contains(&SortBy::Signature);
+                    self.origins.update(ctx, &snapshot.processes, wanted);
+                    self.origins.apply(&mut snapshot.processes);
                     self.snapshot = snapshot;
+                    if self.tab == Tab::Network {
+                        self.network.refresh();
+                    }
                     self.learn_titles();
                     self.dirty = true;
                 }
@@ -491,6 +524,10 @@ impl App {
         if self.names.receive() {
             self.names.apply(&mut self.snapshot.processes);
             self.learn_titles();
+            self.dirty = true;
+        }
+        if self.origins.receive() {
+            self.origins.apply(&mut self.snapshot.processes);
             self.dirty = true;
         }
         if let Ok(error) = self.errors.1.try_recv() {
@@ -600,6 +637,7 @@ impl App {
                 self.apply(Action::Select(key));
                 self.show_details = Some(key);
             }
+            Action::Connections(name, keys) => self.show_connections(name, &keys),
             Action::OpenLocation(key) => match sys::image_path(key) {
                 Some(path) => self.apply(Action::ShowFile(path)),
                 None => {
@@ -662,7 +700,9 @@ impl App {
             self.columns.push(SortBy::Status);
             let order = |c: &SortBy| COLUMNS.iter().position(|(by, _)| by == c);
             self.columns.sort_by_key(order);
-            self.want_columns();
+            if !self.mark_wanted() {
+                let _ = self.wake.send(());
+            }
         }
         self.message = Some(match errors.first() {
             Some(error) if done.is_empty() => (false, format!("{name}: {error}")),
@@ -793,6 +833,7 @@ impl App {
         let (sort, descending) = (self.sort, self.descending);
         let (columns, memory_percent) = (&self.columns, self.memory_percent);
         let mut choose_columns = false;
+        let is_admin = self.is_admin;
 
         // Если столбцов слишком много, таблица прокручивается вбок.
         let gaps = ui.spacing().item_spacing.x * (columns.len() - 1) as f32;
@@ -816,7 +857,7 @@ impl App {
             .header(24.0, |mut header| {
                 for (by, title) in COLUMNS.into_iter().filter(|(c, _)| columns.contains(c)) {
                     let title = title.get();
-                    let (_, cell) = header.col(|ui| {
+                    let (_, mut cell) = header.col(|ui| {
                         let layout = if is_text(by) {
                             Layout::left_to_right(Align::Center)
                         } else {
@@ -835,6 +876,9 @@ impl App {
                             ui.add(Label::new(text).selectable(false));
                         });
                     });
+                    if !is_admin && matches!(by, SortBy::NetDown | SortBy::NetUp) {
+                        cell = cell.on_hover_text(tr("Видно только с правами администратора", "Visible only to an administrator"));
+                    }
                     if cell.clicked() {
                         new_sort = Some(by);
                     }
@@ -926,6 +970,18 @@ impl App {
                                     let shown = p.gpu.map_or("–".into(), |v| format!("{v:.1}%"));
                                     number(ui, shown, p.gpu.is_some_and(|v| v >= 0.05));
                                 }
+                                SortBy::NetDown | SortBy::NetUp => {
+                                    let value = p.net.map(|n| n[usize::from(column == SortBy::NetUp)]);
+                                    number(ui, value.map_or("–".into(), speed), value.is_some_and(|v| v >= 1.0));
+                                }
+                                SortBy::Signature => {
+                                    if let Some(origin) = &p.origin {
+                                        let shown = RichText::new(origin.text());
+                                        let shown = details::doubtful(ui, shown, origin.doubt());
+                                        ui.add_space(TEXT_INDENT);
+                                        ui.add(Label::new(shown).selectable(false).truncate());
+                                    }
+                                }
                                 SortBy::Threads => number(ui, p.threads.to_string(), true),
                                 SortBy::Handles => number(ui, p.handles.to_string(), true),
                             }
@@ -958,6 +1014,11 @@ impl App {
                                 action = Some(Action::Freeze(p.title.to_string(), keys, !frozen));
                                 ui.close();
                             }
+                            if ui.button(CONNECTIONS.get()).clicked() {
+                                let keys = group.members.iter().map(|&i| processes[i].key);
+                                action = Some(Action::Connections(p.title.to_string(), keys.collect()));
+                                ui.close();
+                            }
                             if ui.button(OPEN_LOCATION.get()).clicked() {
                                 action = Some(Action::OpenLocation(p.key));
                                 ui.close();
@@ -973,6 +1034,10 @@ impl App {
                     response.context_menu(|ui| {
                         if ui.button(tr("Подробности", "Details")).clicked() {
                             action = Some(Action::Details(p.key));
+                            ui.close();
+                        }
+                        if ui.button(CONNECTIONS.get()).clicked() {
+                            action = Some(Action::Connections(p.title.to_string(), vec![p.key]));
                             ui.close();
                         }
                         ui.separator();
@@ -1022,7 +1087,7 @@ impl App {
             self.descending = if self.sort == by {
                 !self.descending
             } else {
-                by == SortBy::Status || !(is_text(by) || by == SortBy::Pid)
+                matches!(by, SortBy::Status | SortBy::Signature) || !(is_text(by) || by == SortBy::Pid)
             };
             self.sort = by;
             self.dirty = true;
@@ -1104,7 +1169,7 @@ impl App {
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
-        self.receive();
+        self.receive(&ctx);
         let gliding = self.graphs.advance(self.passed, self.moving && self.show_graphs && self.tab == Tab::Processes);
         let fading = self.motion.is_fading(self.now) || self.now - self.tab_since < motion::FADE;
         if self.moving && fading {
@@ -1140,6 +1205,7 @@ impl App {
             ui.multiply_opacity(opacity);
             match self.tab {
                 Tab::Processes => self.table(ui),
+                Tab::Network => self.network_tab(ui),
                 Tab::Autostart => self.autostart_tab(ui),
                 Tab::Locks => self.locks_tab(ui),
                 Tab::History => self.history_tab(ui),

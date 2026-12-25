@@ -17,9 +17,11 @@ use windows_sys::Win32::System::Threading::OpenProcessToken;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use crate::lang::{Text, say, tr};
+use crate::graphs::speed;
 use crate::icons::IconId;
+use crate::sign::{self, Doubt, Origin};
 use crate::sys::{self, Handle, ProcKey, Process};
-use crate::{Action, App, OPEN_LOCATION, icon, kill_button, model};
+use crate::{Action, App, CONNECTIONS, OPEN_LOCATION, icon, kill_button, model};
 
 /// `None` — Windows не дала узнать.
 #[derive(Default, Debug)]
@@ -38,6 +40,9 @@ pub struct Details {
     parent: (String, Option<ProcKey>),
     info: Option<Info>,
     result: Receiver<Info>,
+    /// Большой файл проверяется дольше остального, поэтому подпись приходит отдельно.
+    origin: Option<Origin>,
+    checked: Receiver<Origin>,
 }
 
 impl App {
@@ -52,18 +57,26 @@ impl App {
         };
         // Имя пользователя Windows иногда ищет в сети, окно ждать этого не должно.
         let (done, result) = channel();
+        let (signed, checked) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = done.send(collect(key));
             ctx.request_repaint();
+            let origin = sys::image_path(key).map(|path| sign::check(&path));
+            let _ = signed.send(origin.unwrap_or_default());
+            ctx.request_repaint();
         });
-        self.details = Some(Details { process, alive: true, parent, info: None, result });
+        self.details =
+            Some(Details { process, alive: true, parent, info: None, result, origin: None, checked });
     }
 
     pub fn details_dialog(&mut self, ctx: &egui::Context) {
         let Some(details) = &mut self.details else { return };
         if let Ok(info) = details.result.try_recv() {
             details.info = Some(info);
+        }
+        if let Ok(origin) = details.checked.try_recv() {
+            details.origin = Some(origin);
         }
         let key = details.process.key;
         match self.snapshot.processes.iter().find(|p| p.key == key) {
@@ -79,7 +92,7 @@ impl App {
         let lines = details.lines();
         let (mut close, mut action, mut open_parent) = (false, None, None);
         let modal = egui::Modal::new(egui::Id::unique("details")).show(ctx, |ui| {
-            ui.set_width(560.0);
+            ui.set_width(650.0);
             ui.horizontal(|ui| {
                 icon(ui, self.icons.get(&id));
                 let title = RichText::new(&*details.process.title).size(18.0).strong();
@@ -104,6 +117,11 @@ impl App {
                         });
                     }
                     None => {
+                        let mut value = RichText::new(value);
+                        let doubt = details.origin.as_ref().map(Origin::doubt);
+                        if let Some(doubt) = doubt.filter(|_| *name == SIGNATURE.get()) {
+                            value = doubtful(ui, value, doubt);
+                        }
                         ui.add(Label::new(value).wrap());
                     }
                 });
@@ -117,6 +135,9 @@ impl App {
                 }
                 if ui.add_enabled(details.alive, egui::Button::new(OPEN_LOCATION.get())).clicked() {
                     action = Some(Action::OpenLocation(key));
+                }
+                if ui.add_enabled(details.alive, egui::Button::new(CONNECTIONS.get())).clicked() {
+                    action = Some(Action::Connections(details.process.title.to_string(), vec![key]));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui.button(tr("Закрыть", "Close")).clicked();
@@ -141,6 +162,7 @@ impl App {
 }
 
 const PARENT: Text = Text("Кто запустил", "Started by");
+const SIGNATURE: Text = Text("Подпись файла", "File signature");
 const COMMAND: Text = Text("Параметры запуска", "Command line");
 
 impl Details {
@@ -154,6 +176,10 @@ impl Details {
             (tr("Файл", "File"), p.name.to_string()),
             ("PID", p.key.pid.to_string()),
             (tr("Расположение", "Location"), info(|i| i.path.clone())),
+            (
+                SIGNATURE.get(),
+                self.origin.as_ref().map_or_else(|| tr("проверяю…", "checking…").into(), Origin::explain),
+            ),
             (COMMAND.get(), info(|i| i.command.clone())),
             (PARENT.get(), self.parent.0.clone()),
             (tr("Когда запущен", "Started"), started(p.key.created)),
@@ -166,7 +192,23 @@ impl Details {
                 tr("Нагрузка", "Load"),
                 say!("процессор {:.1}%, память {:.1} МБ", "processor {:.1}%, memory {:.1} MB", p.cpu, p.memory as f64 / 1048576.0),
             ),
+            (
+                tr("Сеть", "Network"),
+                match p.net {
+                    Some([down, up]) => say!("приём {}, отдача {}", "download {}, upload {}", speed(down), speed(up)),
+                    None => tr("видно только с правами администратора", "visible only to an administrator").into(),
+                },
+            ),
         ]
+    }
+}
+
+/// Цветом отмечено только то, к чему стоит присмотреться.
+pub fn doubtful(ui: &Ui, text: RichText, doubt: Doubt) -> RichText {
+    match doubt {
+        Doubt::Strong => text.color(ui.visuals().error_fg_color),
+        Doubt::Some => text.color(ui.visuals().warn_fg_color),
+        Doubt::None | Doubt::Unknown => text,
     }
 }
 

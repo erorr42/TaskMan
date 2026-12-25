@@ -31,7 +31,7 @@ const VIEW: u32 = KEY_WOW64_64KEY;
 
 pub const ONLY_YOU: Text = Text("только вы", "only you");
 pub const EVERYONE: Text = Text("все пользователи", "all users");
-pub const NEED_ADMIN: Text = Text("запустите диспетчер от имени администратора", "run this program as administrator");
+pub const NEED_ADMIN: Text = Text("запустите TaskMan от имени администратора", "run TaskMan as administrator");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Root {

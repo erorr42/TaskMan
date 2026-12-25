@@ -561,12 +561,13 @@ fn shows_disk_net_and_gpu() {
     next.load = load::Load {
         disk: Some(load::Disk { busy: 42.0, read: 3e6, write: 1e6 }),
         net: Some(load::Net { down: 2_097_152.0, up: 1_048_576.0 }),
-        gpu: Some(load::Gpu { busy: 17.0, memory_used: 2 << 30, memory_total: 8 << 30 }),
+        gpu: Some(load::Gpu { busy: 17.0, memory_used: 2 << 30, memory_total: 8 << 30, temperature: Some(57.0), clock: Some(1.9e9) }),
+        cpu_clock: Some(3.8e9),
     };
     assert!(h.out.send(Ok(next)));
     h.settle();
     for text in ["42%", "чтение 2.9, запись 1.0 МБ/с", "3.0 МБ/с", "↓ 2.0, ↑ 1.0 МБ/с", "5.0 МБ/с",
-        "17%", "память 2.0 из 8.0 ГБ"]
+        "17%", "57 °C, 1.9 ГГц, память 2.0 из 8.0 ГБ", "3.8 ГГц, потоков: 3"]
     {
         assert!(h.shows(text), "нет «{text}»: {:?}", h.texts);
     }
@@ -798,7 +799,7 @@ fn english_leaves_no_russian_text() {
         left.extend(texts.cloned());
     };
     h.click("English");
-    let title = egui::ViewportCommand::Title("Process Manager".into());
+    let title = egui::ViewportCommand::Title("TaskMan".into());
     assert!(h.commands.contains(&title));
     assert!(h.shows("Processes: 3") && h.shows("Processor") && h.shows("100.0 MB"), "{:?}", h.texts);
     check(&h, &mut left);
@@ -829,6 +830,16 @@ fn english_leaves_no_russian_text() {
         h.click(tab);
         check(&h, &mut left);
     }
+    // Слово «Network» есть и на графике, поэтому без щелчка.
+    let ctx = h.ctx.clone();
+    h.app.open_tab(&ctx, Tab::Network);
+    h.settle();
+    assert!(h.shows("Connected to"));
+    check(&h, &mut left);
+    h.app.network.only = Some(("beta".into(), vec![]));
+    h.settle();
+    assert!(h.shows("Only beta") && h.shows("Nothing found"));
+    check(&h, &mut left);
     assert!(left.is_empty(), "{left:?}");
 
     // Выбор сохраняется, и вернуться можно той же кнопкой.
@@ -921,4 +932,80 @@ fn history_tells_where_program_is() {
     h.click_with("beta.exe", PointerButton::Secondary);
     h.click("Показать в процессах");
     assert!(h.app.tab == Tab::Processes && h.shows("beta.exe") && !h.shows("alpha.exe"));
+}
+
+/// Настоящий занятый порт: находится по номеру, и видно, какая программа его держит.
+#[test]
+fn busy_port_leads_to_program() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let mut snapshot = fake();
+    snapshot.processes.push(process(std::process::id(), 0, "сервер.exe", 0.0, 1));
+    let mut h = Harness::new(snapshot);
+    let ctx = h.ctx.clone();
+    h.app.open_tab(&ctx, Tab::Network);
+    h.settle();
+    h.click("Порт, адрес или программа");
+    h.frame(vec![Event::Text(port.clone())]);
+    h.settle();
+    assert!(h.shows("ждёт, только с этого компьютера") && h.shows(&port), "{:?}", h.texts);
+    h.click_with("сервер.exe", PointerButton::Secondary);
+    h.click("Завершить процесс");
+    assert!(h.shows("Завершить сервер.exe"));
+    h.click("Отмена");
+
+    // Программа закрылась: со следующим замером строка исчезает сама.
+    drop(listener);
+    assert!(h.out.send(Ok(fake())));
+    h.settle();
+    assert!(h.shows(&format!("Порт {port} свободен")), "{:?}", h.texts);
+}
+
+#[test]
+fn connections_of_one_program_open_from_list() {
+    let _listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut snapshot = fake();
+    snapshot.processes.push(process(std::process::id(), 0, "сервер.exe", 0.0, 1));
+    let mut h = Harness::new(snapshot);
+    h.click_with("сервер.exe", PointerButton::Secondary);
+    h.click("Подключения");
+    assert!(h.app.tab == Tab::Network && h.shows("Только сервер.exe"), "{:?}", h.texts);
+    let rows = |h: &Harness| h.texts.iter().filter(|t| t.0 == "TCP" || t.0 == "UDP").count();
+    let mine = rows(&h);
+    assert!(mine > 0 && h.shows("ждёт, только с этого компьютера"));
+    h.click("Только сервер.exe  ×");
+    assert!(rows(&h) > mine);
+}
+
+#[test]
+fn network_use_is_shown_and_summed() {
+    let mut snapshot = fake();
+    for (i, net) in [[3_145_728.0, 0.0], [1_048_576.0, 524_288.0]].into_iter().enumerate() {
+        snapshot.processes[i].name = "app.exe".into();
+        snapshot.processes[i].title = "app.exe".into();
+        snapshot.processes[i].net = Some(net);
+    }
+    let mut h = Harness::new(snapshot);
+    h.app.columns = vec![SortBy::Name, SortBy::NetDown, SortBy::NetUp];
+    h.settle();
+    assert!(h.shows("4.0 МБ/с") && h.shows("512 КБ/с") && h.shows("–"), "{:?}", h.texts);
+    h.click("Приём");
+    assert!(h.shows("Приём ▼"));
+    assert_eq!(&*h.app.rows.groups[h.app.rows.rows[0].index].total.name, "app.exe");
+}
+
+/// Подпись настоящей программы Windows: в столбце и в подробностях.
+#[test]
+fn signature_is_shown_in_column_and_details() {
+    let (mut child, snapshot, _) = victim();
+    let mut h = Harness::new(snapshot);
+    h.press("columns");
+    h.click("Подпись");
+    h.press("columns");
+    h.wait_for("Microsoft Windows");
+    let key = h.app.snapshot.processes[0].key;
+    h.app.apply(Action::Details(key));
+    h.wait_for("файл не изменён");
+    child.kill().unwrap();
+    child.wait().unwrap();
 }

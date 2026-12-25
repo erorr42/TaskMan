@@ -1,16 +1,20 @@
-//! Нагрузка на диск, сеть и видеокарту. Всё читается без прав администратора.
+//! Нагрузка на диск, сеть и видеокарту, температура и частоты.
+//! Всё читается без прав администратора.
 
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
 use windows_sys::Wdk::Graphics::Direct3D::{
-    D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_QUERYSTATISTICS,
+    D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2,
+    D3DKMT_NODE_PERFDATA, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS,
     D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE,
     D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER, D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
     D3DKMT_QUERYSTATISTICS_SEGMENT,
-    D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryStatistics,
+    D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
+    D3DKMTQueryStatistics, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_NODEPERFDATA,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LUID};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -21,6 +25,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+use windows_sys::Win32::System::Performance::{
+    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
+};
+use windows_sys::Win32::System::Power::{
+    CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation,
+};
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
 
 use crate::sys::{Handle, ProcKey, Process};
@@ -46,6 +57,10 @@ pub struct Gpu {
     pub busy: f32,
     pub memory_used: u64,
     pub memory_total: u64,
+    /// Градусы Цельсия.
+    pub temperature: Option<f32>,
+    /// Частота ядра, Гц.
+    pub clock: Option<f64>,
 }
 
 /// `None` — Windows не отдала данные.
@@ -54,6 +69,8 @@ pub struct Load {
     pub disk: Option<Disk>,
     pub net: Option<Net>,
     pub gpu: Option<Gpu>,
+    /// Средняя частота процессора с учётом ускорения, Гц.
+    pub cpu_clock: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +93,7 @@ pub struct Meter {
     nodes: HashMap<(usize, u32), i64>,
     /// Когда и сколько работали блоки видеокарты для каждого процесса.
     users: (Option<Instant>, HashMap<NodeOf, i64>),
+    clock: Clock,
 }
 
 impl Meter {
@@ -87,6 +105,7 @@ impl Meter {
             adapters: adapters(),
             nodes: HashMap::new(),
             users: (None, HashMap::new()),
+            clock: Clock::Opening(Frequency::start()),
         };
         meter.read();
         meter
@@ -96,7 +115,12 @@ impl Meter {
         let now = Instant::now();
         let seconds = (now - self.last).as_secs_f64().max(0.001);
         self.last = now;
-        Load { disk: self.disk(seconds), net: self.net(seconds), gpu: self.gpu(seconds) }
+        Load {
+            disk: self.disk(seconds),
+            net: self.net(seconds),
+            gpu: self.gpu(seconds),
+            cpu_clock: self.clock.read(),
+        }
     }
 
     fn disk(&mut self, seconds: f64) -> Option<Disk> {
@@ -177,6 +201,8 @@ impl Meter {
         let mut result = Gpu::default();
         let mut nodes = HashMap::new();
         let mut answered = false;
+        // Датчики нужны той видеокарты, память которой показана.
+        let mut main = self.adapters.first().copied().unwrap_or_default();
         for (index, &adapter) in self.adapters.iter().enumerate() {
             let Some(about) = statistics(adapter, D3DKMT_QUERYSTATISTICS_ADAPTER, 0) else {
                 continue;
@@ -214,9 +240,11 @@ impl Meter {
             }
             if total > result.memory_total {
                 (result.memory_used, result.memory_total) = (used, total);
+                main = adapter;
             }
         }
         self.nodes = nodes;
+        (result.temperature, result.clock) = gpu_sensors(main);
         if !answered {
             // Драйвер мог перезапуститься: тогда у видеокарты новый номер.
             self.adapters = adapters();
@@ -302,6 +330,130 @@ fn adapters() -> Vec<LUID> {
     list.into_iter().map(|a| a.AdapterLuid).collect()
 }
 
+/// Температура и частота ядра. Умеют это не все драйверы: тогда там отказ или нули.
+fn gpu_sensors(adapter: LUID) -> (Option<f32>, Option<f64>) {
+    let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: adapter, hAdapter: 0 };
+    // SAFETY: структуры настоящего размера, открытая видеокарта закрывается здесь же.
+    unsafe {
+        if D3DKMTOpenAdapterFromLuid(&mut open) < 0 {
+            return (None, None);
+        }
+        let mut whole = D3DKMT_ADAPTER_PERFDATA::default();
+        // Нулевой блок — это 3D.
+        let mut node = D3DKMT_NODE_PERFDATA::default();
+        let ask = |kind, data: *mut std::ffi::c_void, size: usize| {
+            let mut query = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: kind,
+                pPrivateDriverData: data,
+                PrivateDriverDataSize: size as u32,
+            };
+            D3DKMTQueryAdapterInfo(&mut query) >= 0
+        };
+        let first = ask(KMTQAITYPE_ADAPTERPERFDATA, (&raw mut whole).cast(), size_of_val(&whole));
+        let second = ask(KMTQAITYPE_NODEPERFDATA, (&raw mut node).cast(), size_of_val(&node));
+        D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter });
+        // Температура в десятых долях градуса. Больше 150° видеокарта не выдержит: это ошибка.
+        let temperature = whole.Temperature as f32 / 10.0;
+        let clock = node.Frequency as f64;
+        (
+            (first && (1.0..150.0).contains(&temperature)).then_some(temperature),
+            (second && (1e6..1e10).contains(&clock)).then_some(clock),
+        )
+    }
+}
+
+/// Счётчик Windows, который показывает частоту в процентах от обычной: при ускорении больше 100.
+struct Frequency {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    /// Обычная частота, Гц.
+    base: f64,
+}
+
+// SAFETY: запрос PDH не привязан к потоку, пользуется им всегда кто-то один.
+unsafe impl Send for Frequency {}
+
+impl Drop for Frequency {
+    fn drop(&mut self) {
+        // SAFETY: запрос открыт в `open` и больше никем не закрывается.
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+impl Frequency {
+    /// Windows открывает первый счётчик почти полсекунды, замеры ждать этого не должны.
+    fn start() -> Receiver<Self> {
+        let (done, result) = channel();
+        std::thread::spawn(move || Self::open().map(|f| done.send(f)));
+        result
+    }
+
+    fn open() -> Option<Self> {
+        let base = base_clock()?;
+        let path = "\\Processor Information(_Total)\\% Processor Performance";
+        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let (mut query, mut counter) = (null_mut(), null_mut());
+        // SAFETY: указатели ведут на локальные переменные, путь завершён нулём.
+        unsafe {
+            if PdhOpenQueryW(null(), 0, &mut query) != 0 {
+                return None;
+            }
+            let mut opened = Self { query, counter, base };
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
+                return None;
+            }
+            opened.counter = counter;
+            PdhCollectQueryData(query);
+            Some(opened)
+        }
+    }
+
+    fn read(&self) -> Option<f64> {
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        // SAFETY: запрос и счётчик открыты, на этот формат заполняется поле doubleValue.
+        let percent = unsafe {
+            if PdhCollectQueryData(self.query) != 0
+                || PdhGetFormattedCounterValue(self.counter, PDH_FMT_DOUBLE, null_mut(), &mut value) != 0
+            {
+                return None;
+            }
+            value.Anonymous.doubleValue
+        };
+        (percent > 0.0).then_some(self.base * percent / 100.0)
+    }
+}
+
+enum Clock {
+    Opening(Receiver<Frequency>),
+    Ready(Frequency),
+}
+
+impl Clock {
+    fn read(&mut self) -> Option<f64> {
+        if let Self::Opening(result) = self {
+            let opened = result.try_recv().ok()?;
+            *self = Self::Ready(opened);
+            // Скорость считается между двумя замерами, поэтому первое число будет через секунду.
+            return None;
+        }
+        let Self::Ready(frequency) = self else { return None };
+        frequency.read()
+    }
+}
+
+fn base_clock() -> Option<f64> {
+    // Место для самого большого числа потоков в одной группе процессоров.
+    let mut list = [PROCESSOR_POWER_INFORMATION::default(); 64];
+    let size = size_of_val(&list) as u32;
+    // SAFETY: размер буфера настоящий.
+    let status = unsafe {
+        CallNtPowerInformation(ProcessorInformation, null(), 0, list.as_mut_ptr().cast(), size)
+    };
+    let fastest = list.iter().map(|p| p.MaxMhz).max()?;
+    (status == 0 && fastest > 0).then_some(f64::from(fastest) * 1e6)
+}
+
 fn statistics(adapter: LUID, kind: i32, index: u32) -> Option<D3DKMT_QUERYSTATISTICS> {
     process_statistics(adapter, kind, index, null_mut())
 }
@@ -348,6 +500,16 @@ mod tests {
         if let Some(gpu) = load.gpu {
             assert!((0.0..=100.0).contains(&gpu.busy) && gpu.memory_used <= gpu.memory_total);
         }
+    }
+
+    #[test]
+    fn reads_processor_clock() {
+        // На виртуальной машине счётчика может не быть, но программа обязана это пережить.
+        let Some(frequency) = Frequency::open() else { return };
+        std::thread::sleep(Duration::from_millis(200));
+        let clock = frequency.read().unwrap();
+        println!("{:.2} ГГц", clock / 1e9);
+        assert!((1e8..1e10).contains(&clock), "{clock}");
     }
 
     #[test]

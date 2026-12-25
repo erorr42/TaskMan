@@ -1,4 +1,4 @@
-# Process Manager (taskman)
+# TaskMan
 
 [Русский](README.md)
 
@@ -13,9 +13,12 @@ consists of a single file and needs no installation.
 - **Columns:** right-click the table header to choose them: status, publisher, user, GPU load, command line and more.
 - **Control:** end a process, a group or a process with its children, change priority, open the file location.
 - **Freezing:** pause a program without closing it and let it continue later from the same point.
-- **History:** what loaded the processor, memory, disk and graphics card over the last 24 hours, even while minimized. Right-click a program to open its folder, even after it was closed.
+- **History:** what loaded the processor, memory, disk, network and graphics card over the last 24 hours, even while minimized. Right-click a program to open its folder, even after it was closed.
 - **Details:** path, command line, user, rights and what started the process.
-- **Live graphs:** processor (total and by core), memory, disk, network and graphics card.
+- **Network:** the addresses each program is connected to and the ports it uses. If a port is busy, type its number into the search.
+- **Download and upload by program:** two columns in the list and a section in History. Needs administrator rights.
+- **File signature:** who released the program, whether the file was altered and whether it runs from a temporary folder. Shown in Details and in the Signature column.
+- **Live graphs:** processor (total and by core), memory, disk, network and graphics card, with clock speeds and graphics card temperature.
 - **Startup:** everything that starts with Windows, including Microsoft Store apps and third-party scheduled tasks.
 - **Locked files:** drop in a file or folder that cannot be deleted to see which process is using it.
 - **Tray icon:** shows processor load while the window is minimized.
@@ -29,8 +32,8 @@ Ready-made programs are in the Releases section.
 
 | File | For |
 |---|---|
-| `taskman-…-x64.zip` | regular 64-bit Windows 10 and 11, Windows 11 on ARM |
-| `taskman-…-x86.zip` | 32-bit Windows 10 and Windows 10 on ARM |
+| `TaskMan-…-x64.zip` | regular 64-bit Windows 10 and 11, Windows 11 on ARM |
+| `TaskMan-…-x86.zip` | 32-bit Windows 10 and Windows 10 on ARM |
 
 Unpack the archive and run the program. It has no digital signature, so Windows may show a warning.
 To continue, click “More info” → “Run anyway”.
@@ -45,6 +48,8 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 - A frozen program stays frozen after this one is closed. Open it again to unfreeze.
 - Parts of Windows that the computer could hang without cannot be frozen.
 - Some system processes need administrator rights: use the shield button in the top bar.
+- The signature check is a hint, not an antivirus. Many ordinary programs are not signed. It works offline, so it will not notice a revoked signature.
+- Windows does not give programs the processor temperature: that takes a separate driver, so it is not shown.
 - A dash in the GPU column means that Windows does not show this value without administrator rights.
 - Dragging files into the window does not work with administrator rights. This is how Windows works.
 

@@ -28,13 +28,15 @@ pub enum Metric {
     Cpu,
     Memory,
     Disk,
+    Net,
     Gpu,
 }
 
-const METRICS: [(Metric, Text, Color32); 4] = [
+const METRICS: [(Metric, Text, Color32); 5] = [
     (Metric::Cpu, Text("Процессор", "Processor"), graphs::CPU),
     (Metric::Memory, Text("Память", "Memory"), graphs::MEMORY),
     (Metric::Disk, Text("Диск", "Disk"), graphs::DISK),
+    (Metric::Net, Text("Сеть", "Network"), graphs::NET),
     (Metric::Gpu, Text("Видеокарта", "Graphics"), graphs::GPU),
 ];
 
@@ -45,13 +47,14 @@ const PERIODS: [(i64, Text); 3] = [
 ];
 
 /// Средние значения за минуту в порядке `Metric`.
-type Values = [f32; 4];
+type Values = [f32; METRICS.len()];
 
 struct Minute {
     /// Минут с начала 1970 года.
     time: i64,
     /// `None`, если Windows не отдала данные.
-    total: [Option<f32>; 4],
+    samples: u32,
+    total: [Option<f32>; METRICS.len()],
     programs: Vec<(Arc<str>, Values)>,
 }
 
@@ -60,8 +63,8 @@ struct Minute {
 struct Current {
     time: i64,
     samples: u32,
-    total: [(f64, u32); 4],
-    programs: HashMap<Arc<str>, [f64; 4]>,
+    total: [(f64, u32); METRICS.len()],
+    programs: HashMap<Arc<str>, [f64; METRICS.len()]>,
 }
 
 impl Current {
@@ -70,12 +73,13 @@ impl Current {
         let mut list: Vec<(&Arc<str>, Values)> =
             self.programs.iter().map(|(name, sum)| (name, sum.map(|v| (v / count) as f32))).collect();
         let mut keep = HashSet::new();
-        for i in 0..4 {
+        for i in 0..METRICS.len() {
             list.sort_unstable_by(|a, b| b.1[i].total_cmp(&a.1[i]));
             keep.extend(list.iter().take(TOP).filter(|p| p.1[i] > 0.0).map(|p| p.0));
         }
         Minute {
             time: self.time,
+            samples: self.samples,
             total: self.total.map(|(sum, n)| (n > 0).then(|| (sum / f64::from(n)) as f32)),
             programs: list
                 .iter()
@@ -101,6 +105,8 @@ struct Program {
     name: Arc<str>,
     average: f32,
     peak: f32,
+    /// Среднее, умноженное на время: для сети это объём в байтах.
+    total: f64,
     /// Минута с самой большой нагрузкой.
     when: i64,
     path: Option<Arc<str>>,
@@ -147,6 +153,7 @@ impl Journal {
             Some(snapshot.cpu),
             Some(mem_percent(snapshot)),
             load.disk.map(|d| d.busy),
+            load.net.map(|n| (n.down + n.up) as f32),
             load.gpu.map(|g| g.busy),
         ];
         for ((sum, count), value) in current.total.iter_mut().zip(total) {
@@ -157,11 +164,13 @@ impl Journal {
         }
         for p in &snapshot.processes {
             if !current.programs.contains_key(&p.name) {
-                current.programs.insert(Arc::clone(&p.name), [0.0; 4]);
+                current.programs.insert(Arc::clone(&p.name), [0.0; METRICS.len()]);
             }
             let Some(sum) = current.programs.get_mut(&p.name) else { continue };
             let gpu = f64::from(p.gpu.unwrap_or(0.0));
-            for (sum, value) in sum.iter_mut().zip([f64::from(p.cpu), p.memory as f64, p.io, gpu]) {
+            let net = p.net.map_or(0.0, |[down, up]| down + up);
+            let values = [f64::from(p.cpu), p.memory as f64, p.io, net, gpu];
+            for (sum, value) in sum.iter_mut().zip(values) {
                 *sum += value;
             }
         }
@@ -190,10 +199,13 @@ impl Journal {
                     name: Arc::clone(name),
                     average: 0.0,
                     peak: -1.0,
+                    total: 0.0,
                     when: 0,
                     path: self.paths.get(name).cloned(),
                 });
                 program.average += value;
+                // Замеры идут раз в секунду.
+                program.total += f64::from(value) * f64::from(minute.samples);
                 if value > program.peak {
                     (program.peak, program.when) = (value, minute.time);
                 }
@@ -290,6 +302,10 @@ impl App {
                 "У программ учтены все чтения и записи, не только на диск.",
                 "For programs, all reads and writes are counted, not only those to the disk.",
             ),
+            Metric::Net if !self.is_admin => tr(
+                "По программам обмен виден только с правами администратора (щит вверху).",
+                "Use by each program is visible only to an administrator (the shield above).",
+            ),
             _ => tr(
                 "Записывается, пока программа открыта, в том числе свёрнутой. При закрытии стирается.",
                 "Recorded while this program is open, even minimized. Erased when it is closed.",
@@ -319,17 +335,22 @@ impl App {
         let format = |value: f32| match metric {
             Metric::Cpu | Metric::Gpu => format!("{value:.1}%"),
             Metric::Memory => say!("{:.1} МБ", "{:.1} MB", value / 1048576.0),
-            Metric::Disk => speed(f64::from(value)),
+            Metric::Disk | Metric::Net => speed(f64::from(value)),
         };
         self.icons.set_scale(ui.ctx().pixels_per_point());
         let mut missing = Vec::new();
         let mut selected = None;
         let mut action = None;
+        // О сети обычно спрашивают, сколько скачано, а не с какой средней скоростью.
+        let second = match metric {
+            Metric::Net => tr("Всего", "Total"),
+            _ => tr("В среднем", "Average"),
+        };
         let titles: &[&str] = match one_minute {
-            true => &[tr("Программа", "Program"), tr("В среднем", "Average")],
+            true => &[tr("Программа", "Program"), second],
             false => &[
                 tr("Программа", "Program"),
-                tr("В среднем", "Average"),
+                second,
                 tr("Максимум", "Peak"),
                 tr("Когда", "When"),
             ],
@@ -379,7 +400,13 @@ impl App {
                             label.on_hover_text(&*program.name);
                         }
                     });
-                    line.col(|ui| number(ui, format(program.average), true));
+                    line.col(|ui| {
+                        let shown = match metric {
+                            Metric::Net => volume(program.total),
+                            _ => format(program.average),
+                        };
+                        number(ui, shown, true);
+                    });
                     if !one_minute {
                         line.col(|ui| number(ui, format(program.peak), true));
                         line.col(|ui| number(ui, clock(program.when), true));
@@ -427,6 +454,15 @@ impl App {
     }
 }
 
+fn volume(bytes: f64) -> String {
+    let mib = bytes / 1048576.0;
+    match mib {
+        1024.0.. => say!("{:.1} ГБ", "{:.1} GB", mib / 1024.0),
+        1.0.. => say!("{mib:.1} МБ", "{mib:.1} MB"),
+        _ => say!("{:.0} КБ", "{:.0} KB", (mib * 1024.0).ceil()),
+    }
+}
+
 /// Рисует график и возвращает минуту, по которой щёлкнули.
 fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Option<i64>) -> Option<i64> {
     let size = Vec2::new(ui.available_width(), HEIGHT);
@@ -445,11 +481,19 @@ fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Optio
         return None;
     }
 
+    // Всё, кроме сети, измеряется в процентах.
+    let (top, describe): (f32, fn(f32) -> String) = match metric {
+        Metric::Net => {
+            let highest = report.points.iter().map(|p| p.1).fold(graphs::MIN_SPEED, f32::max);
+            (graphs::scale(highest), |v| speed(f64::from(v)))
+        }
+        _ => (100.0, |v| format!("{v:.0}%")),
+    };
     let start = report.now - (period - 1);
     let step = rect.width() / (period - 1) as f32;
     let x = |minute: i64| rect.left() + (minute - start) as f32 * step;
     let at = |&(minute, value): &(i64, f32)| {
-        let y = egui::lerp(rect.bottom()..=rect.top() + 2.0, (value / 100.0).clamp(0.0, 1.0));
+        let y = egui::lerp(rect.bottom()..=rect.top() + 2.0, (value / top).clamp(0.0, 1.0));
         Pos2::new(x(minute), y)
     };
     // Пока компьютер спал, записей не было: в этом месте линия прерывается.
@@ -464,7 +508,7 @@ fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Optio
         painter.hline(rect.x_range(), rect.bottom() - rect.height() * quarter as f32 / 4.0, grid);
     }
     let small = FontId::proportional(10.5);
-    painter.text(rect.min + Vec2::new(4.0, 1.0), Align2::LEFT_TOP, "100%", small.clone(), weak);
+    painter.text(rect.min + Vec2::new(4.0, 1.0), Align2::LEFT_TOP, describe(top), small.clone(), weak);
     for sixth in 0..=6 {
         let minute = start + (period - 1) * sixth / 6;
         let align = match sixth {
@@ -487,7 +531,7 @@ fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Optio
     if (at(nearest).x - pointer.x).abs() > step.max(8.0) {
         return None;
     }
-    let text = format!("{}: {:.0}%", clock(nearest.0), nearest.1);
+    let text = format!("{}: {}", clock(nearest.0), describe(nearest.1));
     mark(ui, &painter, rect, at(nearest), text, color);
     response.clicked().then_some(nearest.0)
 }
@@ -515,14 +559,38 @@ mod tests {
         let report = journal.report(Metric::Cpu, 60, None);
         assert_eq!(report.now, 101);
         assert_eq!(report.points, [(100, 33.0), (101, 90.0)]);
-        let found = |name: &str, average, peak, when| Program { name: name.into(), average, peak, when, path: None };
-        assert_eq!(report.programs, [found("mail", 46.5, 90.0, 101), found("game", 15.0, 30.0, 100)]);
+        let found = |name: &str, average, peak, when| Program { name: name.into(), average, peak, when, path: None, total: 0.0 };
+        let plain = |report: Report| -> Vec<Program> {
+            report.programs.into_iter().map(|p| Program { total: 0.0, ..p }).collect()
+        };
+        assert_eq!(plain(report), [found("mail", 46.5, 90.0, 101), found("game", 15.0, 30.0, 100)]);
 
         let minute = journal.report(Metric::Cpu, 60, Some(100));
-        assert_eq!(minute.programs, [found("game", 30.0, 30.0, 100), found("mail", 3.0, 3.0, 100)]);
         assert_eq!(minute.points.len(), 2);
+        assert_eq!(plain(minute), [found("game", 30.0, 30.0, 100), found("mail", 3.0, 3.0, 100)]);
         assert!(journal.report(Metric::Disk, 60, None).points.is_empty());
         assert_eq!(journal.report(Metric::Cpu, 1, None).points, [(101, 90.0)]);
+    }
+
+    #[test]
+    fn counts_how_much_was_downloaded() {
+        let mut journal = Journal::default();
+        for (minute, seconds, rate) in [(100, 60, 1000.0), (101, 30, 5000.0)] {
+            let mut snapshot = snapshot(&[("browser", 0.0), ("mail", 0.0)]);
+            snapshot.processes[0].net = Some([rate, rate / 10.0]);
+            snapshot.load.net = Some(crate::load::Net { down: rate, up: rate / 10.0 });
+            for _ in 0..seconds {
+                journal.add(&snapshot, minute);
+            }
+        }
+        let report = journal.report(Metric::Net, 60, None);
+        assert_eq!(report.points, [(100, 1100.0), (101, 5500.0)]);
+        assert_eq!(report.programs.len(), 1);
+        let browser = &report.programs[0];
+        assert_eq!((browser.total, browser.peak, browser.when), (60.0 * 1100.0 + 30.0 * 5500.0, 5500.0, 101));
+        assert_eq!(volume(browser.total), "226 КБ");
+        assert_eq!(volume(3.0 * 1048576.0), "3.0 МБ");
+        assert_eq!(volume(2.5 * 1073741824.0), "2.5 ГБ");
     }
 
     #[test]

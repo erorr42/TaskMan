@@ -12,17 +12,17 @@ BEGIN
     BEGIN
         BLOCK "041904B0"
         BEGIN
-            VALUE "FileDescription", "Диспетчер процессов"
-            VALUE "ProductName", "Диспетчер процессов"
-            VALUE "OriginalFilename", "taskman.exe"
+            VALUE "FileDescription", "TaskMan"
+            VALUE "ProductName", "TaskMan"
+            VALUE "OriginalFilename", "TaskMan.exe"
             VALUE "FileVersion", "0.1.0"
             VALUE "ProductVersion", "0.1.0"
         END
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "Process Manager"
-            VALUE "ProductName", "Process Manager"
-            VALUE "OriginalFilename", "taskman.exe"
+            VALUE "FileDescription", "TaskMan"
+            VALUE "ProductName", "TaskMan"
+            VALUE "OriginalFilename", "TaskMan.exe"
             VALUE "FileVersion", "0.1.0"
             VALUE "ProductVersion", "0.1.0"
         END

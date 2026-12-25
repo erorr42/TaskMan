@@ -131,7 +131,7 @@ impl App {
         ui.separator();
         ui.checkbox(&mut self.memory_percent, tr("Память в процентах", "Memory as a percentage"));
         if self.columns != before {
-            self.want_columns();
+            self.want_columns(ui.ctx());
             ui.request_repaint();
         }
     }

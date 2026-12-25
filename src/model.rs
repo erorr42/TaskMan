@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::sign;
 use crate::sys::{ProcKey, Process, Status};
 
 /// Столбец списка; по любому можно сортировать.
@@ -18,9 +19,12 @@ pub enum SortBy {
     Cpu,
     Memory,
     Io,
+    NetDown,
+    NetUp,
     Gpu,
     Threads,
     Handles,
+    Signature,
     Command,
 }
 
@@ -159,6 +163,14 @@ fn total(processes: &[Process], members: &[usize]) -> Process {
             (Some(a), Some(b)) => Some(a + b),
             (a, b) => a.or(b),
         };
+        sum.net = match (sum.net, p.net) {
+            (Some(a), Some(b)) => Some([a[0] + b[0], a[1] + b[1]]),
+            (a, b) => a.or(b),
+        };
+        // Видно должно быть самое сомнительное.
+        if sign::order(sum.origin.as_ref(), p.origin.as_ref()).is_lt() {
+            sum.origin.clone_from(&p.origin);
+        }
         sum.status = match (sum.status, p.status) {
             (Status::Hung, _) | (_, Status::Hung) => Status::Hung,
             (a, b) if a == b => a,
@@ -248,6 +260,9 @@ fn sort(indices: &mut [usize], processes: &[Process], view: &View<'_>) {
             SortBy::Threads => a.threads.cmp(&b.threads),
             SortBy::Handles => a.handles.cmp(&b.handles),
             SortBy::Gpu => a.gpu.unwrap_or(-1.0).total_cmp(&b.gpu.unwrap_or(-1.0)),
+            SortBy::NetDown => net(a, 0).total_cmp(&net(b, 0)),
+            SortBy::NetUp => net(a, 1).total_cmp(&net(b, 1)),
+            SortBy::Signature => sign::order(a.origin.as_ref(), b.origin.as_ref()),
             SortBy::Status => a.status.cmp(&b.status),
             SortBy::File => text_order(&a.name, &b.name),
             SortBy::Publisher => known_first(&a.publisher, &b.publisher, view.descending),
@@ -260,6 +275,10 @@ fn sort(indices: &mut [usize], processes: &[Process], view: &View<'_>) {
             .then_with(|| text_order(&a.name, &b.name))
             .then_with(|| a.key.pid.cmp(&b.key.pid))
     });
+}
+
+fn net(p: &Process, side: usize) -> f64 {
+    p.net.map_or(-1.0, |n| n[side])
 }
 
 /// Пустые строки всегда внизу, в какую бы сторону ни сортировали.

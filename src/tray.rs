@@ -456,6 +456,7 @@ mod tests {
                 disk: Some(Disk { busy: 100.0, ..Default::default() }),
                 net: Some(Net { down: 9e9, up: 9e9 }),
                 gpu: Some(Gpu { busy: 100.0, ..Default::default() }),
+                ..Default::default()
             },
             ..Default::default()
         };

@@ -16,8 +16,8 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
     "--remap-path-prefix=$PSScriptRoot=taskman"
 ) -join [char]0x1f
 $builds = @(
-    @{ Triple = 'x86_64-pc-windows-msvc'; Exe = 'taskman.exe'; Zip = 'x64' }
-    @{ Triple = 'i686-pc-windows-msvc'; Exe = 'taskman-32.exe'; Zip = 'x86' }
+    @{ Triple = 'x86_64-pc-windows-msvc'; Exe = 'TaskMan.exe'; Zip = 'x64' }
+    @{ Triple = 'i686-pc-windows-msvc'; Exe = 'TaskMan-32.exe'; Zip = 'x86' }
 )
 try {
     cargo build --release --locked --target $builds[0].Triple --target $builds[1].Triple
@@ -37,7 +37,7 @@ foreach ($build in $builds) {
     }
     $exe = "dist\$($build.Exe)"
     Copy-Item $built $exe -Force
-    $zip = "dist\taskman-$version-$($build.Zip).zip"
+    $zip = "dist\TaskMan-$version-$($build.Zip).zip"
     Compress-Archive -Path $exe, LICENSE, THIRD-PARTY.txt -DestinationPath $zip -Force
     "$zip  SHA256 $((Get-FileHash $zip).Hash)"
 }
