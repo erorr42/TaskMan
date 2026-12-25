@@ -1,0 +1,922 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod admin;
+mod autostart;
+mod details;
+mod feed;
+mod graphs;
+mod icons;
+mod load;
+mod locks;
+mod model;
+mod motion;
+mod names;
+mod prefs;
+mod raster;
+mod shell;
+mod shortcut;
+mod sys;
+mod tabs;
+mod tray;
+mod window;
+
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+use egui::{
+    Align, Align2, Color32, FontId, Key, Label, Layout, Mesh, Pos2, Rect, RichText, Sense,
+    Stroke, StrokeKind, TextStyle, Theme, Ui, Vec2,
+};
+use egui_extras::{Column, TableBuilder};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    IsIconic, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+};
+
+use feed::{Input, Output, feed};
+use graphs::{Graphs, speed};
+use icons::{IconId, Icons};
+use load::Meter;
+use model::{Mode, Rows, SortBy, View};
+use motion::{Motion, fade};
+use names::Names;
+use prefs::Prefs;
+use sys::{Collector, ProcKey, Process, Snapshot};
+use tabs::Tab;
+use tray::Tray;
+
+const INTERVAL: Duration = Duration::from_secs(1);
+const ACCENT: Color32 = Color32::from_rgb(56, 142, 222);
+const HEAT_COLOR: Color32 = Color32::from_rgb(240, 130, 20);
+const OPEN_LOCATION: &str = "Открыть расположение файла";
+const KILL_COLOR: Color32 = Color32::from_rgb(190, 50, 50);
+
+fn main() -> Result<(), winit::error::EventLoopError> {
+    admin::wait_for_previous(std::env::args());
+    let is_admin = admin::is_admin();
+    if is_admin {
+        admin::allow_system_processes();
+    }
+    let ctx = egui::Context::default();
+    let hwnd = Arc::new(AtomicIsize::new(0));
+    let tray = Arc::new(OnceLock::new());
+    // Сбор данных стартует раньше окна, чтобы список был готов к первому кадру.
+    let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
+    let file = prefs::path();
+    let saved = file.as_deref().map(prefs::load).unwrap_or_default();
+    app.use_prefs(&saved);
+    app.is_admin = is_admin;
+    use_windows_font(&ctx);
+    use_style(&ctx, app.animate);
+    let size = window::run(
+        window::Settings {
+            title: if is_admin { "Диспетчер процессов (администратор)" } else { "Диспетчер процессов" },
+            size: saved.size,
+            min_size: prefs::MIN_SIZE,
+            icon: 1,
+        },
+        ctx,
+        move |handle| hwnd.store(handle, Ordering::Relaxed),
+        |ui| app.show(ui),
+    )?;
+    if let Some(tray) = tray.get() {
+        tray.remove();
+    }
+    if let Some(file) = &file {
+        // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
+        let _ = prefs::save(file, &app.prefs(size));
+    }
+    Ok(())
+}
+
+/// Контрастный текст покрупнее; тема, светлая или тёмная, берётся из Windows.
+fn use_style(ctx: &egui::Context, animate: bool) {
+    for (theme, text, weak) in [(Theme::Dark, 225, 165), (Theme::Light, 25, 95)] {
+        ctx.style_mut_of(theme, |style| {
+            style.animation_time = if animate { 0.12 } else { 0.0 };
+            style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+            style.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+            style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(text);
+            style.visuals.widgets.inactive.fg_stroke.color = Color32::from_gray(text);
+            style.visuals.weak_text_color = Some(Color32::from_gray(weak));
+        });
+    }
+}
+
+/// Настройка Windows «Анимировать элементы управления и элементы внутри окна».
+fn windows_animates() -> bool {
+    let mut on = 1i32;
+    // SAFETY: для этого запроса функция пишет один BOOL.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0);
+    }
+    on != 0
+}
+
+/// Segoe UI, как в остальной системе; если его нет, остаётся встроенный шрифт.
+fn use_windows_font(ctx: &egui::Context) {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\segoeui.ttf")) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("segoe".into(), egui::FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe".into());
+        ctx.set_fonts(fonts);
+    }
+}
+
+/// Фоновый поток: раз в секунду снимает данные и будит окно, только если оно не свёрнуто.
+fn collect(
+    ctx: egui::Context,
+    hwnd: Arc<AtomicIsize>,
+    tray: Arc<OnceLock<Tray>>,
+    out: Output,
+    wake: Receiver<()>,
+) {
+    let mut collector = Collector::new();
+    // Первый замер даёт список сразу; загрузку покажет второй, ей нужна точка отсчёта.
+    if !out.send(collector.sample()) {
+        return;
+    }
+    ctx.request_repaint();
+    // Уже после первого списка: открытие окна счётчики не задерживают.
+    let mut meter = Meter::new();
+    let mut wait = Duration::from_millis(250);
+    loop {
+        match wake.recv_timeout(wait) {
+            Ok(()) => std::thread::sleep(Duration::from_millis(250)),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let start = Instant::now();
+        let load = meter.read();
+        let sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
+        let window = hwnd.load(Ordering::Relaxed);
+        if window != 0
+            && tray.get().is_none()
+            && let Some(new) = Tray::start(window)
+        {
+            let _ = tray.set(new);
+        }
+        if let (Some(tray), Ok(snapshot)) = (tray.get(), &sample) {
+            tray.update(snapshot);
+        }
+        if !out.send(sample) {
+            return;
+        }
+        // SAFETY: IsIconic допускает любой дескриптор, даже уже недействительный.
+        if unsafe { IsIconic(window as _) } == 0 {
+            ctx.request_repaint();
+        }
+        // Ровно раз в секунду, вместе с самим замером: иначе график двигался бы рывками.
+        wait = INTERVAL.saturating_sub(start.elapsed());
+    }
+}
+
+struct Confirm {
+    title: String,
+    targets: Vec<(ProcKey, String)>,
+}
+
+enum Action {
+    Kill(ProcKey),
+    KillTree(ProcKey),
+    KillGroup(String, Vec<ProcKey>),
+    OpenLocation(ProcKey),
+    Details(ProcKey),
+    Priority(ProcKey, u32, &'static str),
+    Toggle(ProcKey),
+    ToggleGroup(Arc<str>),
+    Select(ProcKey),
+}
+
+struct App {
+    samples: Input,
+    /// Первый кадр ждёт первый снимок, чтобы окно открылось сразу со списком.
+    await_first: bool,
+    wake: Sender<()>,
+    snapshot: Snapshot,
+    graphs: Graphs,
+    motion: Motion,
+    /// Плавные переходы включены в Windows.
+    animate: bool,
+    /// Есть ли движение в этом кадре: в неактивном окне его нет.
+    moving: bool,
+    now: f64,
+    /// Секунд с прошлого кадра.
+    passed: f32,
+    tab_since: f64,
+    rows: Rows,
+    dirty: bool,
+    search: String,
+    sort: SortBy,
+    descending: bool,
+    mode: Mode,
+    collapsed: HashSet<ProcKey>,
+    expanded: HashSet<Arc<str>>,
+    selected: Option<ProcKey>,
+    path: Option<String>,
+    confirm: Option<Confirm>,
+    message: Option<(bool, String)>,
+    icons: Icons,
+    names: Names,
+    /// Ошибки из фоновых потоков.
+    errors: (Sender<String>, Receiver<String>),
+    /// Программа запущена с правами администратора.
+    is_admin: bool,
+    /// Окно уже ждёт ответа Windows о перезапуске.
+    restarting: Arc<AtomicBool>,
+    hwnd: Arc<AtomicIsize>,
+    tab: Tab,
+    autostart: Vec<autostart::Entry>,
+    check: Option<locks::Check>,
+    details: Option<details::Details>,
+    /// Чьи подробности открыть в этом кадре.
+    show_details: Option<ProcKey>,
+}
+
+impl App {
+    fn new(ctx: egui::Context, hwnd: Arc<AtomicIsize>, tray: Arc<OnceLock<Tray>>) -> Self {
+        let (out, samples) = feed();
+        let (wake, wake_rx) = channel();
+        let icons = Icons::start(ctx.clone());
+        let names = Names::start(ctx.clone());
+        let window = Arc::clone(&hwnd);
+        std::thread::spawn(move || collect(ctx, window, tray, out, wake_rx));
+        Self {
+            await_first: true,
+            animate: windows_animates(),
+            icons,
+            names,
+            hwnd,
+            ..Self::with_channels(samples, wake)
+        }
+    }
+
+    fn with_channels(samples: Input, wake: Sender<()>) -> Self {
+        Self {
+            samples,
+            await_first: false,
+            wake,
+            snapshot: Snapshot::default(),
+            graphs: Graphs::default(),
+            motion: Motion::default(),
+            animate: false,
+            moving: false,
+            now: 0.0,
+            passed: 0.0,
+            tab_since: f64::NEG_INFINITY,
+            rows: Rows::default(),
+            dirty: true,
+            search: String::new(),
+            sort: SortBy::Cpu,
+            descending: true,
+            mode: Mode::Groups,
+            collapsed: HashSet::new(),
+            expanded: HashSet::new(),
+            selected: None,
+            path: None,
+            confirm: None,
+            message: None,
+            icons: Icons::default(),
+            names: Names::default(),
+            errors: channel(),
+            is_admin: false,
+            restarting: Arc::default(),
+            hwnd: Arc::default(),
+            tab: Tab::Processes,
+            autostart: Vec::new(),
+            check: None,
+            details: None,
+            show_details: None,
+        }
+    }
+
+    fn use_prefs(&mut self, prefs: &Prefs) {
+        self.sort = prefs.sort;
+        self.descending = prefs.descending;
+        self.mode = prefs.mode;
+        self.graphs.show_cores = prefs.cores;
+        self.dirty = true;
+    }
+
+    fn prefs(&self, size: [f64; 2]) -> Prefs {
+        Prefs {
+            size,
+            sort: self.sort,
+            descending: self.descending,
+            mode: self.mode,
+            cores: self.graphs.show_cores,
+        }
+    }
+
+    fn receive(&mut self) {
+        // Снимок занимает единицы миллисекунд; предел нужен, чтобы окно открылось в любом случае.
+        if std::mem::take(&mut self.await_first) {
+            self.samples.wait(Duration::from_millis(100));
+        }
+        let samples = self.samples.take();
+        // У более ранних замеров списка процессов уже нет, они нужны только графикам.
+        let latest = samples.iter().rposition(Result::is_ok);
+        for (index, sample) in samples.into_iter().enumerate() {
+            match sample {
+                Ok(mut snapshot) => {
+                    self.graphs.add(&snapshot);
+                    if Some(index) != latest {
+                        continue;
+                    }
+                    self.icons.forget_closed(snapshot.processes.iter().map(|p| p.key));
+                    self.names.update(&snapshot.processes);
+                    self.names.apply(&mut snapshot.processes);
+                    self.snapshot = snapshot;
+                    self.dirty = true;
+                }
+                Err(error) => self.message = Some((false, error)),
+            }
+        }
+        self.icons.receive();
+        if self.names.receive() {
+            self.names.apply(&mut self.snapshot.processes);
+            self.dirty = true;
+        }
+        if let Ok(error) = self.errors.1.try_recv() {
+            self.message = Some((false, error));
+        }
+        if self.dirty {
+            self.dirty = false;
+            let list = &self.snapshot.processes;
+            if self.selected.is_some_and(|k| !list.iter().any(|p| p.key == k)) {
+                self.selected = None;
+                self.path = None;
+            }
+            self.rows = model::build_rows(
+                list,
+                &View {
+                    search: &self.search,
+                    sort: self.sort,
+                    descending: self.descending,
+                    mode: self.mode,
+                    collapsed: &self.collapsed,
+                    expanded: &self.expanded,
+                },
+            );
+            self.motion.update(&self.rows, list, self.now);
+        }
+    }
+
+    fn find(&self, key: ProcKey) -> Option<&Process> {
+        self.snapshot.processes.iter().find(|p| p.key == key)
+    }
+
+    /// Понятное название процесса для сообщений.
+    fn title_of(&self, key: ProcKey) -> String {
+        self.find(key).map_or_else(|| "Процесс".into(), |p| p.title.to_string())
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Select(key) => {
+                if self.selected != Some(key) {
+                    self.selected = Some(key);
+                    self.path = sys::image_path(key);
+                }
+            }
+            Action::Toggle(key) => {
+                if !self.collapsed.remove(&key) {
+                    self.collapsed.insert(key);
+                }
+                self.dirty = true;
+            }
+            Action::ToggleGroup(name) => {
+                if self.expanded.remove(&name) {
+                    // Выделение не должно оставаться на строке, которую уже не видно.
+                    if self
+                        .selected
+                        .and_then(|k| self.find(k))
+                        .is_some_and(|p| model::group_key(&p.name) == name) {
+                        self.selected = None;
+                        self.path = None;
+                    }
+                } else {
+                    self.expanded.insert(name);
+                }
+                self.dirty = true;
+            }
+            Action::Kill(key) => {
+                let file = self.find(key).filter(|p| p.title != p.name);
+                let file = file.map_or_else(String::new, |p| format!("{}, ", p.name));
+                let name = self.title_of(key);
+                self.confirm = Some(Confirm {
+                    title: format!("Завершить {name} ({file}PID {})?", key.pid),
+                    targets: vec![(key, name)],
+                });
+            }
+            Action::KillTree(key) => {
+                let list = &self.snapshot.processes;
+                let targets: Vec<_> = model::descendants(list, key)
+                    .into_iter()
+                    .map(|i| (list[i].key, list[i].title.to_string()))
+                    .collect();
+                self.confirm = Some(Confirm {
+                    title: format!(
+                        "Завершить {} и все дочерние процессы? Всего: {}",
+                        self.title_of(key),
+                        targets.len()
+                    ),
+                    targets,
+                });
+            }
+            Action::KillGroup(name, keys) => {
+                self.confirm = Some(Confirm {
+                    title: format!("Завершить все процессы {name}? Всего: {}", keys.len()),
+                    targets: keys.into_iter().map(|key| (key, name.clone())).collect(),
+                });
+            }
+            Action::Details(key) => {
+                self.apply(Action::Select(key));
+                self.show_details = Some(key);
+            }
+            Action::OpenLocation(key) => match sys::image_path(key) {
+                Some(path) => {
+                    let errors = self.errors.0.clone();
+                    // Проводник может открываться долго, окно ждать его не должно.
+                    std::thread::spawn(move || {
+                        if let Err(error) = shell::show_in_folder(&path) {
+                            let _ = errors.send(error);
+                        }
+                    });
+                }
+                None => {
+                    let text = "не удалось узнать, где лежит файл: процесс защищён Windows";
+                    self.message = Some((false, format!("{}: {text}", self.title_of(key))));
+                }
+            },
+            Action::Priority(key, class, label) => {
+                let name = self.title_of(key);
+                self.message = Some(match sys::set_priority(key, class) {
+                    Ok(()) => (true, format!("{name}: приоритет «{label}»")),
+                    Err(e) => (false, format!("{name}: {e}")),
+                });
+            }
+        }
+    }
+
+    fn kill(&mut self, targets: Vec<(ProcKey, String)>) {
+        let total = targets.len();
+        let errors: Vec<String> = targets
+            .into_iter()
+            .filter_map(|(key, name)| {
+                // Дочерний процесс мог закрыться сам вслед за главным: цель достигнута.
+                let error = sys::terminate(key).err().filter(|e| e != sys::ALREADY_GONE)?;
+                Some(format!("{name} ({}): {error}", key.pid))
+            })
+            .collect();
+        self.message = Some(if let Some(first) = errors.first() {
+            let done = total - errors.len();
+            (false, format!("Завершено {done} из {total}. {first}"))
+        } else {
+            (true, format!("Завершено процессов: {total}"))
+        });
+        let _ = self.wake.send(());
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        self.graphs.show(ui, &self.snapshot);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("Поиск по имени или PID (Ctrl+F)")
+                    .desired_width(280.0),
+            );
+            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+                search.request_focus();
+            }
+            self.dirty |= search.changed();
+            if !self.search.is_empty() && ui.button("Очистить").clicked() {
+                self.search.clear();
+                self.dirty = true;
+            }
+            for (mode, label) in [(Mode::Groups, "Группы"), (Mode::Tree, "Дерево")] {
+                let mut on = self.mode == mode;
+                if ui.checkbox(&mut on, label).changed() {
+                    self.mode = if on { mode } else { Mode::List };
+                    self.dirty = true;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = kill_button("Завершить процесс", self.selected.is_some());
+                if ui.add_enabled(self.selected.is_some(), button).clicked()
+                    && let Some(key) = self.selected
+                {
+                    self.apply(Action::Kill(key));
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn footer(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(format!("Процессов: {}", self.snapshot.processes.len()));
+            if self.rows.matched != self.snapshot.processes.len() {
+                ui.label(format!("найдено: {}", self.rows.matched));
+            }
+            ui.separator();
+            if let Some((ok, text)) = &self.message {
+                let color = if *ok { ui.visuals().text_color() } else { ui.visuals().error_fg_color };
+                ui.add(Label::new(RichText::new(text).color(color)).truncate());
+            } else if let Some(path) = &self.path {
+                ui.add(Label::new(path).truncate());
+            }
+        });
+    }
+
+    fn table(&mut self, ui: &mut Ui) {
+        const COLUMNS: [(SortBy, &str); 6] = [
+            (SortBy::Name, "Имя"),
+            (SortBy::Pid, "PID"),
+            (SortBy::Cpu, "ЦП"),
+            (SortBy::Memory, "Память"),
+            (SortBy::Io, "Чтение/запись"),
+            (SortBy::Threads, "Потоки"),
+        ];
+        let mut action = None;
+        self.icons.set_scale(ui.ctx().pixels_per_point());
+        let icons = &self.icons;
+        let motion = &mut self.motion;
+        let (now, passed, moving) = (self.now, self.passed, self.moving);
+        let mut missing_icons = Vec::new();
+        let mut new_sort = None;
+        let (rows, groups) = (&self.rows.rows, &self.rows.groups);
+        let processes = &self.snapshot.processes;
+        let grouped = self.mode == Mode::Groups;
+        let mem_total = self.snapshot.mem_total.max(1) as f32;
+        let (selected, collapsed, expanded) = (self.selected, &self.collapsed, &self.expanded);
+        let (sort, descending) = (self.sort, self.descending);
+
+        TableBuilder::new(ui)
+            .striped(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .auto_shrink(false)
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(70.0))
+            .column(Column::exact(75.0))
+            .column(Column::exact(100.0))
+            .column(Column::exact(130.0))
+            .column(Column::exact(80.0))
+            .header(24.0, |mut header| {
+                for (by, title) in COLUMNS {
+                    let (_, cell) = header.col(|ui| {
+                        let layout = if by == SortBy::Name {
+                            Layout::left_to_right(Align::Center)
+                        } else {
+                            Layout::right_to_left(Align::Center)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            let arrow = match (sort == by, descending) {
+                                (false, _) => "",
+                                (true, true) => " ▼",
+                                (true, false) => " ▲",
+                            };
+                            let text = RichText::new(format!("{title}{arrow}")).strong();
+                            ui.add(Label::new(text).selectable(false));
+                        });
+                    });
+                    if cell.clicked() {
+                        new_sort = Some(by);
+                    }
+                }
+            })
+            .body(|body| {
+                body.rows(26.0, rows.len(), |mut line| {
+                    let row = rows[line.index()];
+                    let group = row.is_group.then(|| &groups[row.index]);
+                    let p = group.map_or_else(|| &processes[row.index], |g| &g.total);
+                    let toggle = || match group {
+                        Some(_) => Action::ToggleGroup(model::group_key(&p.name)),
+                        None => Action::Toggle(p.key),
+                    };
+                    let id = (p.key, row.is_group);
+                    let opacity = if moving { motion.opacity(id, now) } else { 1.0 };
+                    let targets = [heat(p.cpu / 100.0), heat(p.memory as f32 / mem_total)];
+                    let [cpu_heat, memory_heat] = motion.heat(id, targets, passed, moving);
+                    let is_selected = group.is_none() && selected == Some(p.key);
+                    line.set_selected(is_selected);
+                    line.col(|ui| {
+                        ui.multiply_opacity(opacity);
+                        ui.add_space(row.depth as f32 * 16.0);
+                        if row.has_children {
+                            let closed = match group {
+                                Some(_) => !expanded.contains(&model::group_key(&p.name)),
+                                None => collapsed.contains(&p.key),
+                            };
+                            let icon = if closed { "►" } else { "▼" };
+                            if ui.add(egui::Button::new(icon).frame(false)).clicked() {
+                                action = Some(toggle());
+                            }
+                        } else if row.depth > 0 || grouped {
+                            ui.add_space(18.0);
+                        }
+                        let id = IconId::Process(p.key);
+                        icon(ui, icons.get(&id));
+                        if !icons.is_requested(&id) {
+                            missing_icons.push(id);
+                        }
+                        let name = match group {
+                            Some(g) => format!("{} ({})", p.title, g.members.len()),
+                            None => p.title.to_string(),
+                        };
+                        let label = ui.add(Label::new(name).selectable(false).truncate());
+                        if p.title != p.name {
+                            label.on_hover_text(&*p.name);
+                        }
+                    });
+                    line.col(|ui| {
+                        ui.multiply_opacity(opacity);
+                        if group.is_none() {
+                            number(ui, p.key.pid.to_string(), true);
+                        }
+                    });
+                    line.col(|ui| {
+                        ui.multiply_opacity(opacity);
+                        if !is_selected {
+                            heat_cell(ui, cpu_heat);
+                        }
+                        number(ui, format!("{:.1}%", p.cpu), p.cpu >= 0.05);
+                    });
+                    line.col(|ui| {
+                        ui.multiply_opacity(opacity);
+                        if !is_selected {
+                            heat_cell(ui, memory_heat);
+                        }
+                        number(ui, format!("{:.1} МБ", p.memory as f64 / 1048576.0), true);
+                    });
+                    line.col(|ui| {
+                        ui.multiply_opacity(opacity);
+                        number(ui, speed(p.io), p.io >= 1.0);
+                    });
+                    line.col(|ui| {
+                        ui.multiply_opacity(opacity);
+                        number(ui, p.threads.to_string(), true);
+                    });
+
+                    let response = line.response();
+                    if let Some(group) = group {
+                        if response.clicked() {
+                            action.get_or_insert_with(toggle);
+                        }
+                        response.context_menu(|ui| {
+                            let label = format!("Завершить все процессы ({})", group.members.len());
+                            if ui.button(label).clicked() {
+                                let keys = group.members.iter().map(|&i| processes[i].key);
+                                action = Some(Action::KillGroup(p.title.to_string(), keys.collect()));
+                                ui.close();
+                            }
+                            if ui.button(OPEN_LOCATION).clicked() {
+                                action = Some(Action::OpenLocation(p.key));
+                                ui.close();
+                            }
+                        });
+                        return;
+                    }
+                    if response.double_clicked() {
+                        action = Some(Action::Details(p.key));
+                    } else if response.clicked() || response.secondary_clicked() {
+                        action.get_or_insert(Action::Select(p.key));
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Подробности").clicked() {
+                            action = Some(Action::Details(p.key));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Завершить процесс").clicked() {
+                            action = Some(Action::Kill(p.key));
+                            ui.close();
+                        }
+                        if ui.button("Завершить с дочерними").clicked() {
+                            action = Some(Action::KillTree(p.key));
+                            ui.close();
+                        }
+                        if ui.button(OPEN_LOCATION).clicked() {
+                            action = Some(Action::OpenLocation(p.key));
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.menu_button("Приоритет", |ui| {
+                            let current = sys::priority(p.key);
+                            for (class, label) in sys::PRIORITIES {
+                                if ui.radio(current == Some(class), label).clicked() {
+                                    action = Some(Action::Priority(p.key, class, label));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+        if !missing_icons.is_empty() {
+            self.icons.request(missing_icons);
+        }
+        if let Some(by) = new_sort {
+            self.descending = if self.sort == by {
+                !self.descending
+            } else {
+                !matches!(by, SortBy::Name | SortBy::Pid)
+            };
+            self.sort = by;
+            self.dirty = true;
+        }
+        if let Some(action) = action {
+            if matches!(action, Action::Select(_)) {
+                self.message = None;
+            }
+            self.apply(action);
+        }
+        if self.dirty {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = &self.confirm else { return };
+        let mut decision = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new(&confirm.title).size(16.0).strong());
+            ui.add_space(6.0);
+            ui.label("Несохранённые данные будут потеряны.");
+            if confirm.targets.len() > 1 {
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    for (key, name) in &confirm.targets {
+                        ui.label(format!("{name} (PID {})", key.pid));
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Отмена").clicked() {
+                    decision = Some(false);
+                }
+                if ui.add(kill_button("Завершить", true)).clicked() {
+                    decision = Some(true);
+                }
+            });
+        });
+        if modal.should_close() {
+            decision.get_or_insert(false);
+        }
+        if let Some(yes) = decision
+            && let Some(confirm) = self.confirm.take()
+            && yes
+        {
+            self.kill(confirm.targets);
+            if self.tab == Tab::Locks {
+                self.recheck(ctx);
+            }
+        }
+    }
+}
+
+impl App {
+    /// Время кадра и движение. Графики едут постоянно, но только в активном окне.
+    fn tick(&mut self, ctx: &egui::Context) {
+        let (now, focused) = ctx.input(|i| (i.time, i.focused));
+        // После паузы не прыгаем сразу к концу.
+        self.passed = (now - self.now).clamp(0.0, 0.1) as f32;
+        self.now = now;
+        self.moving = self.animate && focused;
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.tick(&ctx);
+        self.receive();
+        let gliding = self.graphs.advance(self.passed, self.moving && self.tab == Tab::Processes);
+        let fading = self.motion.is_fading(self.now) || self.now - self.tab_since < motion::FADE;
+        if self.moving && fading {
+            ctx.request_repaint();
+        } else if let Some(pause) = gliding {
+            ctx.request_repaint_after(pause);
+        }
+        self.accept_dropped_file(&ctx);
+        if self.confirm.is_none()
+            && self.details.is_none()
+            && self.tab == Tab::Processes
+            && !ctx.egui_wants_keyboard_input()
+            && let Some(key) = self.selected
+        {
+            if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                self.apply(Action::Kill(key));
+            } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                self.apply(Action::Details(key));
+            }
+        }
+        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        // Вкладка могла только что смениться, поэтому прозрачность считаем после щелчка.
+        let opacity = if self.moving { fade(self.now - self.tab_since) } else { 1.0 };
+        if self.tab == Tab::Processes {
+            egui::Panel::top("header").show(ui, |ui| {
+                ui.multiply_opacity(opacity);
+                self.header(ui);
+            });
+        }
+        egui::Panel::bottom("footer").show(ui, |ui| self.footer(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.multiply_opacity(opacity);
+            match self.tab {
+                Tab::Processes => self.table(ui),
+                Tab::Autostart => self.autostart_tab(ui),
+                Tab::Locks => self.locks_tab(ui),
+            }
+        });
+        if let Some(key) = self.show_details.take() {
+            self.open_details(&ctx, key);
+        }
+        self.details_dialog(&ctx);
+        self.confirm_dialog(&ctx);
+        drop_hint(&ctx);
+    }
+}
+
+/// Пока над окном держат файл, показывает, что его можно отпустить.
+fn drop_hint(ctx: &egui::Context) {
+    if ctx.input(|i| i.raw.hovered_files.is_empty()) {
+        return;
+    }
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop_hint"));
+    let painter = ctx.layer_painter(layer);
+    let rect = ctx.content_rect();
+    let visuals = ctx.global_style().visuals.clone();
+    painter.rect_filled(rect, 0.0, visuals.window_fill.gamma_multiply(0.85));
+    let border = Stroke::new(3.0, ACCENT);
+    painter.rect_stroke(rect.shrink(8.0), 8.0, border, StrokeKind::Inside);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Отпустите, и я покажу, какой процесс держит файл",
+        FontId::proportional(20.0),
+        visuals.strong_text_color(),
+    );
+}
+
+/// Место под значок занято всегда, чтобы имена не сдвигались, когда он загрузится.
+fn icon(ui: &mut Ui, texture: Option<&egui::TextureHandle>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(icons::SIZE), Sense::hover());
+    if let Some(texture) = texture {
+        // Точно по пикселям экрана, иначе мелкий значок размоется.
+        let scale = ui.ctx().pixels_per_point();
+        let min = Pos2::new(
+            (rect.min.x * scale).round() / scale,
+            (rect.min.y * scale).round() / scale,
+        );
+        let mut mesh = Mesh::with_texture(texture.id());
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        mesh.add_rect_with_uv(Rect::from_min_size(min, rect.size()), uv, Color32::WHITE);
+        ui.painter().add(mesh);
+    }
+}
+
+fn number(ui: &mut Ui, text: String, active: bool) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let text = RichText::new(text);
+        let text = if active { text } else { text.weak() };
+        ui.add(Label::new(text).selectable(false));
+    });
+}
+
+pub fn kill_button(text: &str, enabled: bool) -> egui::Button<'_> {
+    if enabled {
+        egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(KILL_COLOR)
+    } else {
+        egui::Button::new(text)
+    }
+}
+
+/// Насколько ярко подсветить долю от всего компьютера, 0..1.
+/// Корень делает заметными и небольшие доли: один процесс редко занимает больше трети.
+fn heat(share: f32) -> f32 {
+    if share < 0.005 { 0.0 } else { share.min(1.0).sqrt() }
+}
+
+fn heat_cell(ui: &Ui, heat: f32) {
+    if heat > 0.0 {
+        let rect = ui.max_rect().expand2(ui.spacing().item_spacing * 0.5);
+        let color = HEAT_COLOR.gamma_multiply((0.08 + 0.72 * heat) * (heat * 20.0).min(1.0));
+        ui.painter().with_clip_rect(rect).rect_filled(rect, 0.0, color);
+    }
+}
+
+#[cfg(test)]
+mod tests;

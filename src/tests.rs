@@ -1,0 +1,646 @@
+//! Проверка окна без экрана: события подаются прямо в egui.
+
+use super::*;
+use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+use std::process::{Child, Command, Stdio};
+
+struct Harness {
+    ctx: egui::Context,
+    app: App,
+    out: Output,
+    texts: Vec<(String, Pos2)>,
+    time: f64,
+    /// Через сколько окно само попросило следующий кадр.
+    pause: Duration,
+    dropped: Vec<egui::DroppedFileHandle>,
+    hovered: Vec<egui::HoveredFile>,
+}
+
+impl Harness {
+    fn new(snapshot: Snapshot) -> Self {
+        let (out, samples) = feed();
+        let (wake, _) = channel();
+        assert!(out.send(Ok(snapshot)));
+        let mut h = Self {
+            ctx: egui::Context::default(),
+            app: App::with_channels(samples, wake),
+            out,
+            texts: Vec::new(),
+            time: 0.0,
+            pause: Duration::MAX,
+            dropped: Vec::new(),
+            hovered: Vec::new(),
+        };
+        h.settle();
+        h
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        // Дольше 0,8 с между нажатием и отпусканием egui считает удержанием, а не щелчком.
+        self.time += 0.2;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 680.0))),
+            time: Some(self.time),
+            dropped_files: std::mem::take(&mut self.dropped),
+            hovered_files: self.hovered.clone(),
+            events,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
+        self.pause = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+        self.texts.clear();
+        for clipped in output.shapes.drain(..) {
+            gather(&clipped.shape, &mut self.texts);
+        }
+        // Текстуры в тесте никуда не загружаются.
+        output.textures_delta.clear();
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            self.frame(vec![]);
+        }
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        for _ in 0..500 {
+            self.frame(vec![]);
+            if self.shows(text) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("не дождались «{text}»: {:?}", self.texts);
+    }
+
+    fn position(&self, text: &str) -> Pos2 {
+        let found = self.texts.iter().rev().find(|(t, _)| t == text);
+        found.unwrap_or_else(|| panic!("нет «{text}» среди {:?}", self.texts)).1
+    }
+
+    fn shows(&self, part: &str) -> bool {
+        self.texts.iter().any(|(t, _)| t.contains(part))
+    }
+
+    fn click_with(&mut self, text: &str, button: PointerButton) {
+        let pos = self.position(text);
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![press(true)]);
+        self.frame(vec![press(false)]);
+        self.settle();
+    }
+
+    fn click(&mut self, text: &str) {
+        self.click_with(text, PointerButton::Primary);
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        let press = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        self.frame(vec![Event::ModifiersChanged(modifiers), press]);
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        self.settle();
+    }
+
+    fn order(&self) -> Vec<u32> {
+        let list = &self.app.snapshot.processes;
+        self.app.rows.rows.iter().map(|r| list[r.index].key.pid).collect()
+    }
+}
+
+fn gather(shape: &Shape, texts: &mut Vec<(String, Pos2)>) {
+    match shape {
+        Shape::Text(t) => texts.push((
+            t.galley.text().to_owned(),
+            t.pos + t.galley.rect.center().to_vec2(),
+        )),
+        Shape::Vec(list) => list.iter().for_each(|s| gather(s, texts)),
+        _ => {}
+    }
+}
+
+fn process(pid: u32, parent: u32, name: &str, cpu: f32, memory: u64) -> Process {
+    Process {
+        key: ProcKey { pid, created: pid as i64 },
+        parent,
+        name: name.into(),
+        title: name.into(),
+        cpu,
+        memory,
+        io: 0.0,
+        threads: 1,
+    }
+}
+
+fn fake() -> Snapshot {
+    Snapshot {
+        processes: vec![
+            process(900_010, 0, "alpha.exe", 1.0, 300 << 20),
+            process(900_020, 900_010, "beta.exe", 7.0, 100 << 20),
+            process(900_030, 0, "gamma.exe", 3.0, 200 << 20),
+        ],
+        cpu: 11.0,
+        cores: vec![31.0, 32.0, 33.0, 34.0],
+        mem_used: 4 << 30,
+        mem_total: 8 << 30,
+        has_rates: true,
+        load: load::Load::default(),
+    }
+}
+
+fn victim() -> (Child, Snapshot, String) {
+    let child = Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut snapshot = Collector::new().sample().unwrap();
+    snapshot.processes.retain(|p| p.key.pid == child.id());
+    let pid = child.id().to_string();
+    (child, snapshot, pid)
+}
+
+#[test]
+fn header_click_changes_sorting() {
+    let mut h = Harness::new(fake());
+    assert_eq!(h.order(), [900_020, 900_030, 900_010]);
+    h.click("Память");
+    // «Память» есть и над графиком; position берёт последнюю, то есть заголовок таблицы.
+    assert_eq!(h.order(), [900_010, 900_030, 900_020]);
+    h.click("Память ▼");
+    assert_eq!(h.order(), [900_020, 900_030, 900_010]);
+}
+
+#[test]
+fn search_and_tree_work() {
+    let mut h = Harness::new(fake());
+    h.click("Дерево");
+    assert_eq!(h.order(), [900_030, 900_010, 900_020]);
+    h.click("▼");
+    assert_eq!(h.order(), [900_030, 900_010]);
+
+    h.key(Key::F, Modifiers::COMMAND);
+    h.frame(vec![Event::Text("BETA".into())]);
+    h.settle();
+    assert_eq!(h.order(), [900_020]);
+    h.click("Очистить");
+    assert_eq!(h.order(), [900_030, 900_010]);
+}
+
+#[test]
+fn group_row_opens_and_closes() {
+    let mut snapshot = fake();
+    snapshot.processes[1].name = "alpha.exe".into();
+    snapshot.processes[1].title = "alpha.exe".into();
+    let mut h = Harness::new(snapshot);
+    // 1 % + 7 %, 300 + 100 МБ; PID у общей строки нет.
+    assert!(h.shows("alpha.exe (2)") && h.shows("8.0%") && h.shows("400.0 МБ"));
+    assert!(!h.shows("900010") && !h.shows("900020"));
+
+    h.click("alpha.exe (2)");
+    assert!(h.shows("900010") && h.shows("900020"));
+    h.click("900020");
+    assert_eq!(h.app.selected.map(|k| k.pid), Some(900_020));
+
+    // Сворачивание снимает выделение: Delete не должен действовать на скрытую строку.
+    h.click("▼");
+    assert!(!h.shows("900020") && h.app.selected.is_none());
+
+    h.click("Группы");
+    assert!(h.shows("900010") && !h.shows("alpha.exe (2)"));
+}
+
+#[test]
+fn delete_asks_first_and_cancel_keeps_process() {
+    let (mut child, snapshot, pid) = victim();
+    let mut h = Harness::new(snapshot);
+    h.click(&pid);
+    assert!(h.shows("PING.EXE") && h.app.path.is_some());
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(h.shows("Завершить PING.EXE"));
+    h.click("Отмена");
+    assert!(h.app.confirm.is_none());
+    assert!(child.try_wait().unwrap().is_none());
+
+    h.click("Завершить процесс");
+    h.click("Завершить");
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert!(h.shows("Завершено процессов: 1"));
+
+    // Процесс исчез из снимка — выделение сбрасывается.
+    assert!(h.out.send(Ok(Snapshot::default())));
+    h.settle();
+    assert!(h.app.selected.is_none());
+}
+
+#[test]
+fn whole_group_is_terminated_after_confirmation() {
+    let (mut first, mut snapshot, _) = victim();
+    let (mut second, other, _) = victim();
+    let (mut third, outsider, _) = victim();
+    snapshot.processes.extend(other.processes);
+    // Третий такой же процесс под другим именем: в группу он не входит.
+    snapshot.processes.extend(outsider.processes);
+    snapshot.processes[2].name = "other.exe".into();
+    snapshot.processes[2].title = "other.exe".into();
+    let mut h = Harness::new(snapshot);
+
+    h.click_with("PING.EXE (2)", PointerButton::Secondary);
+    h.click("Завершить все процессы (2)");
+    assert!(h.shows("Завершить все процессы PING.EXE? Всего: 2"));
+    h.click("Отмена");
+    assert!(first.try_wait().unwrap().is_none() && second.try_wait().unwrap().is_none());
+
+    h.click_with("PING.EXE (2)", PointerButton::Secondary);
+    h.click("Завершить все процессы (2)");
+    // Один процесс закрылся сам, пока окно ждало ответа: это не ошибка.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    h.click("Завершить");
+    assert_eq!(second.wait().unwrap().code(), Some(1));
+    assert!(h.shows("Завершено процессов: 2"));
+    let untouched = third.try_wait().unwrap().is_none();
+    third.kill().unwrap();
+    third.wait().unwrap();
+    assert!(untouched);
+}
+
+#[derive(Debug)]
+struct Dropped(std::path::PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Err("не нужно".into())
+    }
+}
+
+#[test]
+fn dropped_folder_shows_holder_and_frees_it() {
+    let folder = locks::tests::Folder::new("drop");
+    let (mut child, _) = locks::tests::run_from(&folder);
+    let mut h = Harness::new(fake());
+    h.click("Кто держит файл");
+    assert!(h.shows("Перетащите сюда"));
+    h.click("Процессы");
+
+    // Бросаем папку, находясь на другой вкладке.
+    h.dropped = vec![Arc::new(Dropped(folder.0.clone()))];
+    h.frame(vec![]);
+    h.wait_for("Мешают процессы: 1");
+    assert!(h.shows("занят.exe") && h.shows(&child.id().to_string()));
+
+    h.click("Завершить");
+    assert!(child.try_wait().unwrap().is_none(), "завершён без подтверждения");
+    h.click("Завершить");
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    // После завершения папка проверяется заново сама.
+    h.wait_for("Свободно");
+    std::fs::remove_dir_all(&folder.0).unwrap();
+}
+
+#[test]
+fn graph_shows_value_under_pointer() {
+    let mut h = Harness::new(fake());
+    let mut second = fake();
+    second.cpu = 73.0;
+    assert!(h.out.send(Ok(second)));
+    h.settle();
+    // Правый край графика процессора — последний замер, на шаг левее — предыдущий.
+    let step = 167.2 / (graphs::SPAN - 1) as f32;
+    let title = h.position("Процессор");
+    let right = 8.0 + 167.0;
+    for (x, text) in [(right, "73% сейчас"), (right - step, "11%, 1 с назад")] {
+        h.frame(vec![Event::PointerMoved(Pos2::new(x, title.y + 50.0))]);
+        h.settle();
+        assert!(h.shows(text), "нет «{text}»: {:?}", h.texts);
+    }
+    // Там, где истории ещё нет, подписи нет.
+    h.frame(vec![Event::PointerMoved(Pos2::new(30.0, title.y + 50.0))]);
+    h.settle();
+    assert!(!h.shows(" с назад"));
+}
+
+#[test]
+fn friendly_title_is_shown_and_named_in_dialog() {
+    let mut snapshot = fake();
+    snapshot.processes[1].title = "Бета Плеер".into();
+    let mut h = Harness::new(snapshot);
+    assert!(h.shows("Бета Плеер") && !h.shows("beta.exe") && h.shows("alpha.exe"));
+    h.click("Бета Плеер");
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(h.shows("Завершить Бета Плеер (beta.exe, PID 900020)?"), "{:?}", h.texts);
+}
+
+#[test]
+fn menu_offers_file_location() {
+    let mut h = Harness::new(fake());
+    h.click_with("alpha.exe", PointerButton::Secondary);
+    // Такого процесса нет, поэтому Проводник в тесте не открывается.
+    h.click(OPEN_LOCATION);
+    assert!(h.shows("не удалось узнать, где лежит файл"), "{:?}", h.texts);
+}
+
+#[test]
+fn paste_goes_to_search() {
+    let mut h = Harness::new(fake());
+    h.key(Key::F, Modifiers::COMMAND);
+    h.frame(vec![Event::Paste("gam".into())]);
+    h.settle();
+    assert_eq!(h.app.search, "gam");
+    assert_eq!(h.order(), [900_030]);
+}
+
+#[test]
+fn file_over_window_shows_hint() {
+    let mut h = Harness::new(fake());
+    assert!(!h.shows("Отпустите"));
+    h.hovered = vec![egui::HoveredFile::default()];
+    h.settle();
+    assert!(h.shows("Отпустите"));
+    h.hovered.clear();
+    h.settle();
+    assert!(!h.shows("Отпустите"));
+}
+
+#[test]
+fn saved_view_is_restored() {
+    let mut h = Harness::new(fake());
+    h.click("Память");
+    h.click("Дерево");
+    let saved = h.app.prefs([1000.0, 700.0]);
+    let mut next = Harness::new(fake());
+    next.app.use_prefs(&saved);
+    next.settle();
+    assert_eq!(next.app.prefs([1000.0, 700.0]), saved);
+    assert_eq!((saved.sort, saved.mode), (SortBy::Memory, Mode::Tree));
+    assert_eq!(next.order(), h.order());
+}
+
+#[test]
+fn restored_window_catches_up_at_once() {
+    let mut h = Harness::new(fake());
+    for cpu in 0..100 {
+        assert!(h.out.send(Ok(Snapshot { cpu: cpu as f32, ..fake() })));
+    }
+    h.settle();
+    assert_eq!(h.order(), [900_020, 900_030, 900_010]);
+    assert!(h.shows("99%"));
+    // График за время, пока окно было свёрнуто, не прервался.
+    h.frame(vec![Event::PointerMoved(Pos2::new(8.0 + 167.2 / 2.0, 100.0))]);
+    h.settle();
+    assert!(h.shows("30 с назад") || h.shows("29 с назад"), "{:?}", h.texts);
+}
+
+/// Саму кнопку тест не нажимает: она показала бы запрос Windows.
+#[test]
+fn admin_button_is_offered_only_without_rights() {
+    let mut h = Harness::new(fake());
+    assert!(h.shows("Перезапустить от имени администратора"));
+    h.app.is_admin = true;
+    h.click("Кто держит файл");
+    assert!(h.shows("Администратор") && !h.shows("Перезапустить"));
+    assert!(h.shows("перетаскивание не работает"));
+}
+
+#[test]
+fn shows_disk_net_and_gpu() {
+    let mut h = Harness::new(fake());
+    assert!(h.shows("нет данных"));
+    let mut next = fake();
+    next.load = load::Load {
+        disk: Some(load::Disk { busy: 42.0, read: 3e6, write: 1e6 }),
+        net: Some(load::Net { down: 2_097_152.0, up: 1_048_576.0 }),
+        gpu: Some(load::Gpu { busy: 17.0, memory_used: 2 << 30, memory_total: 8 << 30 }),
+    };
+    assert!(h.out.send(Ok(next)));
+    h.settle();
+    for text in ["42%", "чтение 2.9, запись 1.0 МБ/с", "3.0 МБ/с", "↓ 2.0, ↑ 1.0 МБ/с", "5.0 МБ/с",
+        "17%", "память 2.0 из 8.0 ГБ"]
+    {
+        assert!(h.shows(text), "нет «{text}»: {:?}", h.texts);
+    }
+    assert!(!h.shows("нет данных"));
+}
+
+#[test]
+fn click_on_cpu_graph_shows_cores() {
+    let mut h = Harness::new(fake());
+    assert!(!h.shows("33%"));
+    h.click("► по ядрам");
+    for text in ["31%", "32%", "33%", "34%"] {
+        assert!(h.shows(text), "нет {text}: {:?}", h.texts);
+    }
+    assert!(h.app.prefs([900.0, 680.0]).cores);
+    // Список остался на месте и работает.
+    h.click("beta.exe");
+    assert_eq!(h.app.selected.map(|k| k.pid), Some(900_020));
+    h.click("▼ по ядрам");
+    assert!(!h.shows("33%"));
+    h.app.use_prefs(&Prefs { cores: true, ..Prefs::default() });
+    h.settle();
+    assert!(h.shows("33%"));
+}
+
+/// Плавность не должна мешать: щелчки работают сразу, а движение заканчивается.
+#[test]
+fn everything_works_with_animations() {
+    let mut h = Harness::new(fake());
+    use_style(&h.ctx, true);
+    h.app.animate = true;
+    h.click("Автозагрузка");
+    assert_eq!(h.app.tab, Tab::Autostart);
+    h.click("Процессы");
+    h.click("beta.exe");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.shows("Кто запустил"));
+    h.click("Закрыть");
+    h.click("Память");
+    assert_eq!(h.order(), [900_010, 900_030, 900_020]);
+    for _ in 0..20 {
+        h.frame(vec![]);
+    }
+    assert!(!h.ctx.has_requested_repaint(), "окно продолжает рисовать впустую");
+}
+
+/// В покое ползут только графики, и полная частота кадров им не нужна.
+#[test]
+fn idle_window_draws_rarely_and_wakes_up_at_once() {
+    let mut h = Harness::new(fake());
+    use_style(&h.ctx, true);
+    h.app.animate = true;
+    h.click("Память");
+    for _ in 0..20 {
+        h.frame(vec![]);
+    }
+    assert!(h.out.send(Ok(Snapshot { has_rates: true, ..fake() })));
+    for _ in 0..4 {
+        h.time -= 0.15;
+        h.frame(vec![]);
+        assert!(h.pause >= Duration::from_millis(50) && h.pause < Duration::from_millis(60), "{:?}", h.pause);
+    }
+    // Смена вкладки снова идёт на полной частоте.
+    let pos = h.position("Автозагрузка");
+    for pressed in [true, false] {
+        let button = PointerButton::Primary;
+        h.time -= 0.15;
+        h.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE },
+        ]);
+    }
+    assert_eq!(h.app.tab, Tab::Autostart);
+    assert_eq!(h.pause, Duration::ZERO);
+}
+
+#[test]
+fn heat_grows_with_load() {
+    assert_eq!(heat(0.0), 0.0);
+    assert_eq!(heat(0.001), 0.0);
+    assert!(heat(0.05) > 0.1 && heat(0.05) < heat(0.3) && heat(0.3) < heat(1.0));
+    assert_eq!(heat(7.0), 1.0);
+}
+
+#[test]
+fn autostart_tab_lists_entries() {
+    let mut h = Harness::new(fake());
+    h.click("Автозагрузка");
+    // Только просмотр: настоящие галочки тест не трогает.
+    assert!(h.shows(&format!("из {}", h.app.autostart.len())));
+    if let Some(entry) = h.app.autostart.first() {
+        assert!(h.shows(&entry.name));
+    }
+}
+
+#[test]
+fn double_click_shows_details_and_follows_parent() {
+    let mut h = Harness::new(fake());
+    let pos = h.position("beta.exe");
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.frame(vec![press(true), press(false), press(true), press(false)]);
+    h.settle();
+    assert!(h.shows("Кто запустил") && h.shows("alpha.exe (PID 900010)"), "{:?}", h.texts);
+    // Такого процесса на самом деле нет, поэтому сведений о нём Windows не даст.
+    h.wait_for("нет доступа");
+
+    h.click("alpha.exe (PID 900010)");
+    assert!(h.shows("Windows"), "{:?}", h.texts);
+    h.click("Закрыть");
+    assert!(!h.shows("Кто запустил"));
+}
+
+#[test]
+fn details_of_real_process_survive_its_end() {
+    let (mut child, snapshot, pid) = victim();
+    let mut h = Harness::new(snapshot);
+    h.click(&pid);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.wait_for("-n 30 127.0.0.1");
+    h.click("Завершить");
+    assert!(h.shows("Несохранённые данные"), "{:?}", h.texts);
+    h.click("Отмена");
+    assert!(child.try_wait().unwrap().is_none());
+
+    h.key(Key::Enter, Modifiers::NONE);
+    h.wait_for("-n 30 127.0.0.1");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(h.out.send(Ok(Snapshot::default())));
+    h.settle();
+    assert!(h.shows("Процесс уже завершился") && h.shows("-n 30 127.0.0.1"));
+}
+
+#[test]
+fn context_menu_changes_priority() {
+    let (mut child, snapshot, pid) = victim();
+    let key = snapshot.processes[0].key;
+    let mut h = Harness::new(snapshot);
+    h.click_with(&pid, PointerButton::Secondary);
+    h.click("Приоритет");
+    h.click("Низкий");
+    let actual = sys::priority(key);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(actual, Some(0x40));
+}
+
+/// Цена кадра по этапам: cargo test --release -- --ignored --nocapture frame_cost
+#[test]
+#[ignore = "замер, а не проверка"]
+fn frame_cost() {
+    let mut collector = Collector::new();
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        collector.sample().unwrap();
+    }
+    println!("сбор данных: {:?}", start.elapsed() / 50);
+
+    let mut h = Harness::new(collector.sample().unwrap());
+    use_windows_font(&h.ctx);
+    use_style(&h.ctx, true);
+    h.app.animate = true;
+    let mut canvas = raster::Canvas::default();
+    canvas.resize(900, 680);
+    let mut total;
+    let mut meter = Meter::new();
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        meter.read();
+    }
+    println!("диск, сеть, видеокарта: {:?}", start.elapsed() / 20);
+    let snapshot = h.app.snapshot.clone();
+    for _ in 0..60 {
+        h.app.graphs.add(&snapshot);
+    }
+    for (start, cores) in [(10.0, false), (20.0, true)] {
+        h.app.graphs.show_cores = cores;
+        total = [Duration::ZERO; 3];
+        for i in 0..220 {
+            if i % 60 == 0 {
+                h.app.graphs.add(&snapshot);
+            }
+            // Мышь над кнопками: движутся только графики.
+            let pos = Pos2::new(500.0, 195.0);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 680.0))),
+                time: Some(start + i as f64 / 60.0),
+                events: vec![Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let t0 = std::time::Instant::now();
+            let output = h.ctx.run_ui(input, |ui| h.app.show(ui));
+            let t1 = std::time::Instant::now();
+            canvas.update_textures(&output.textures_delta);
+            let primitives = h.ctx.tessellate(output.shapes, 1.0);
+            let t2 = std::time::Instant::now();
+            canvas.paint(primitives, 1.0);
+            let t3 = std::time::Instant::now();
+            if i >= 20 {
+                total[0] += t1 - t0;
+                total[1] += t2 - t1;
+                total[2] += t3 - t2;
+            }
+        }
+        println!("ядра {cores}; интерфейс, сетка, рисование: {:?}", total.map(|t| t / 200));
+    }
+}

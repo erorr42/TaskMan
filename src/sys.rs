@@ -1,0 +1,549 @@
+//! Работа с Windows: снимок процессов, завершение, приоритет.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::load::Load;
+
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessorPerformanceInformation,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GetLastError, HANDLE};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::{
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount,
+    GetExitCodeProcess, GetPriorityClass, GetProcessTimes, IsProcessCritical, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, TerminateProcess,
+};
+
+const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SET_INFORMATION: u32 = 0x0200;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+pub const ALREADY_GONE: &str = "процесс уже завершился";
+const STILL_ACTIVE: u32 = 259;
+
+pub const PRIORITIES: [(u32, &str); 5] = [
+    (0x80, "Высокий"),
+    (0x8000, "Выше среднего"),
+    (0x20, "Обычный"),
+    (0x4000, "Ниже среднего"),
+    (0x40, "Низкий"),
+];
+
+/// PID Windows использует повторно, поэтому процесс определяет пара PID + время запуска.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ProcKey {
+    pub pid: u32,
+    pub created: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub key: ProcKey,
+    pub parent: u32,
+    pub name: Arc<str>,
+    /// Понятное название; пока оно неизвестно, совпадает с именем файла.
+    pub title: Arc<str>,
+    /// Доля всего процессора, 0..100.
+    pub cpu: f32,
+    /// Частный рабочий набор, байты.
+    pub memory: u64,
+    /// Чтение и запись, байт/с.
+    pub io: f64,
+    pub threads: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub processes: Vec<Process>,
+    pub cpu: f32,
+    /// Загрузка каждого потока процессора, 0..100. В первом замере пусто.
+    pub cores: Vec<f32>,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    /// Загрузка и скорости посчитаны; в самом первом замере их ещё нет.
+    pub has_rates: bool,
+    pub load: Load,
+}
+
+/// Раскладка SYSTEM_PROCESS_INFORMATION (в windows-sys часть полей скрыта как Reserved).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawProcess {
+    next_entry_offset: u32,
+    number_of_threads: u32,
+    working_set_private: i64,
+    hard_fault_count: u32,
+    threads_high_watermark: u32,
+    cycle_time: u64,
+    create_time: i64,
+    user_time: i64,
+    kernel_time: i64,
+    name_len: u16,
+    name_max_len: u16,
+    name_ptr: *const u16,
+    base_priority: i32,
+    pid: usize,
+    parent_pid: usize,
+    handle_count: u32,
+    session_id: u32,
+    unique_process_key: usize,
+    peak_virtual_size: usize,
+    virtual_size: usize,
+    page_fault_count: u32,
+    peak_working_set: usize,
+    working_set: usize,
+    quota_peak_paged: usize,
+    quota_paged: usize,
+    quota_peak_non_paged: usize,
+    quota_non_paged: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_page_count: usize,
+    read_ops: i64,
+    write_ops: i64,
+    other_ops: i64,
+    read_bytes: i64,
+    write_bytes: i64,
+    other_bytes: i64,
+}
+
+/// Раскладка SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION. Время в единицах по 100 нс.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawCore {
+    idle: i64,
+    /// Вместе с бездействием.
+    kernel: i64,
+    user: i64,
+    reserved: [i64; 2],
+    interrupts: u32,
+}
+
+/// Windows отдаёт не больше 64 потоков процессора за раз.
+const MAX_CORES: usize = 64;
+
+struct Previous {
+    cpu_time: i64,
+    io_bytes: i64,
+    name: Arc<str>,
+}
+
+pub struct Collector {
+    /// u64, чтобы буфер был выровнен как требует структура.
+    buffer: Vec<u64>,
+    previous: HashMap<ProcKey, Previous>,
+    last: Option<Instant>,
+    cores: f64,
+    core_times: Vec<RawCore>,
+}
+
+impl Collector {
+    pub fn new() -> Self {
+        Self {
+            buffer: vec![0; 64 * 1024],
+            previous: HashMap::new(),
+            last: None,
+            // Все группы процессоров: обычный способ видит не больше 64 потоков.
+            // SAFETY: функция без условий.
+            cores: f64::from(unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)),
+            core_times: Vec::new(),
+        }
+    }
+
+    /// Снимает все процессы одним системным вызовом.
+    pub fn sample(&mut self) -> Result<Snapshot, String> {
+        let filled = self.query()?;
+        let now = Instant::now();
+        let cores = self.read_cores();
+        let elapsed = self.last.map(|t| (now - t).as_secs_f64());
+        self.last = Some(now);
+
+        let mut processes = Vec::with_capacity(self.previous.len() + 16);
+        let mut current = HashMap::with_capacity(self.previous.len() + 16);
+        let mut total_cpu = 0.0;
+        let base = self.buffer.as_ptr().cast::<u8>();
+        let mut offset = 0usize;
+
+        while offset + size_of::<RawProcess>() <= filled {
+            // SAFETY: запись целиком лежит в заполненной ядром части буфера.
+            let raw = unsafe { base.add(offset).cast::<RawProcess>().read_unaligned() };
+            let key = ProcKey {
+                pid: raw.pid as u32,
+                created: raw.create_time,
+            };
+            let cpu_time = raw.user_time + raw.kernel_time;
+            let io_bytes = raw.read_bytes.wrapping_add(raw.write_bytes);
+            let prev = self.previous.get(&key);
+
+            let (cpu, io) = match (prev, elapsed) {
+                (Some(p), Some(dt)) if dt > 0.0 => (
+                    // Время в единицах по 100 нс.
+                    ((cpu_time - p.cpu_time).max(0) as f64 / 1e7 / dt / self.cores * 100.0)
+                        .min(100.0) as f32,
+                    io_bytes.wrapping_sub(p.io_bytes).max(0) as f64 / dt,
+                ),
+                _ => (0.0, 0.0),
+            };
+
+            let name = match prev {
+                Some(p) => Arc::clone(&p.name),
+                None => read_name(&raw),
+            };
+            current.insert(
+                key,
+                Previous {
+                    cpu_time,
+                    io_bytes,
+                    name: Arc::clone(&name),
+                },
+            );
+
+            if key.pid == 0 {
+                // PID 0 — «бездействие»: всё, что не он, и есть загрузка.
+                if elapsed.is_some() && prev.is_some() {
+                    total_cpu = (100.0 - cpu).clamp(0.0, 100.0);
+                }
+            } else {
+                processes.push(Process {
+                    key,
+                    parent: raw.parent_pid as u32,
+                    title: Arc::clone(&name),
+                    name,
+                    cpu,
+                    memory: raw.working_set_private.max(0) as u64,
+                    io,
+                    threads: raw.number_of_threads,
+                });
+            }
+
+            if raw.next_entry_offset == 0 {
+                break;
+            }
+            offset += raw.next_entry_offset as usize;
+        }
+        self.previous = current;
+
+        let (mem_used, mem_total) = memory_status();
+        Ok(Snapshot {
+            processes,
+            cpu: total_cpu,
+            cores,
+            mem_used,
+            mem_total,
+            has_rates: elapsed.is_some(),
+            load: Load::default(),
+        })
+    }
+
+    /// Загрузка каждого потока процессора с прошлого вызова.
+    fn read_cores(&mut self) -> Vec<f32> {
+        let mut times = vec![RawCore::default(); MAX_CORES];
+        let mut filled = 0u32;
+        // SAFETY: указатель и размер описывают наш собственный буфер.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessorPerformanceInformation,
+                times.as_mut_ptr().cast::<c_void>(),
+                size_of_val(times.as_slice()) as u32,
+                &mut filled,
+            )
+        };
+        times.truncate(if status < 0 { 0 } else { filled as usize / size_of::<RawCore>() });
+        let before = std::mem::replace(&mut self.core_times, times);
+        if before.len() != self.core_times.len() {
+            return Vec::new();
+        }
+        before.iter().zip(&self.core_times).map(|(a, b)| busy(a, b)).collect()
+    }
+
+    fn query(&mut self) -> Result<usize, String> {
+        for _ in 0..8 {
+            let bytes = self.buffer.len() * 8;
+            let mut needed = 0u32;
+            // SAFETY: указатель и размер описывают наш собственный буфер.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_PROCESS_INFORMATION_CLASS,
+                    self.buffer.as_mut_ptr().cast::<c_void>(),
+                    bytes as u32,
+                    &mut needed,
+                )
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                // Запас: между вызовами могут появиться новые процессы.
+                let target = (needed as usize).max(bytes) + 64 * 1024;
+                self.buffer.resize(target.div_ceil(8), 0);
+                continue;
+            }
+            if status < 0 {
+                return Err(format!("Windows не отдала список процессов (0x{status:08X})"));
+            }
+            return Ok((needed as usize).min(bytes));
+        }
+        Err("Список процессов растёт быстрее, чем читается".into())
+    }
+}
+
+fn busy(before: &RawCore, after: &RawCore) -> f32 {
+    let all = after.kernel - before.kernel + after.user - before.user;
+    if all <= 0 {
+        return 0.0;
+    }
+    let idle = (after.idle - before.idle) as f64 / all as f64;
+    ((1.0 - idle) * 100.0).clamp(0.0, 100.0) as f32
+}
+
+fn read_name(raw: &RawProcess) -> Arc<str> {
+    if raw.name_ptr.is_null() || raw.name_len == 0 {
+        return if raw.pid == 0 { "Бездействие системы" } else { "Система" }.into();
+    }
+    // SAFETY: ядро кладёт имя в тот же буфер, длина указана в байтах.
+    let wide = unsafe { std::slice::from_raw_parts(raw.name_ptr, raw.name_len as usize / 2) };
+    String::from_utf16_lossy(wide).into()
+}
+
+fn memory_status() -> (u64, u64) {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: dwLength заполнен, как требует функция.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return (0, 0);
+    }
+    (status.ullTotalPhys - status.ullAvailPhys, status.ullTotalPhys)
+}
+
+pub struct Handle(pub HANDLE);
+
+impl Handle {
+    /// Открывает процесс и убеждается, что PID не достался другому процессу.
+    pub fn open(key: ProcKey, access: u32) -> Result<Self, String> {
+        // SAFETY: обычный вызов WinAPI; дескриптор закроет Drop.
+        let raw = unsafe { OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, key.pid) };
+        if raw.is_null() {
+            return Err(last_error());
+        }
+        let handle = Self(raw);
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: все указатели ведут на локальные переменные.
+        if unsafe { GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return Err(last_error());
+        }
+        let actual =
+            ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) as i64;
+        if actual != key.created {
+            return Err(ALREADY_GONE.into());
+        }
+        Ok(handle)
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: дескриптор получен от OpenProcess и закрывается один раз.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn last_error() -> String {
+    // SAFETY: функция без условий.
+    describe(unsafe { GetLastError() })
+}
+
+pub fn describe(code: u32) -> String {
+    match code {
+        5 => "нет доступа: нужны права администратора или процесс защищён Windows".into(),
+        87 => ALREADY_GONE.into(),
+        code => std::io::Error::from_raw_os_error(code as i32).to_string(),
+    }
+}
+
+pub fn terminate(key: ProcKey) -> Result<(), String> {
+    let handle = Handle::open(key, PROCESS_TERMINATE)?;
+    let mut critical = 0;
+    // SAFETY: дескриптор действителен.
+    if unsafe { IsProcessCritical(handle.0, &mut critical) } == 0 {
+        return Err(last_error());
+    }
+    if critical != 0 {
+        return Err("это критический процесс, без него Windows аварийно остановится".into());
+    }
+    // SAFETY: дескриптор открыт с правом PROCESS_TERMINATE.
+    if unsafe { TerminateProcess(handle.0, 1) } == 0 {
+        let error = last_error();
+        // Для уже закрывшегося процесса Windows отвечает «нет доступа».
+        let mut code = STILL_ACTIVE;
+        // SAFETY: дескриптор действителен, указатель ведёт на локальную переменную.
+        let known = unsafe { GetExitCodeProcess(handle.0, &mut code) } != 0;
+        return Err(if known && code != STILL_ACTIVE { ALREADY_GONE.into() } else { error });
+    }
+    Ok(())
+}
+
+pub fn priority(key: ProcKey) -> Option<u32> {
+    let handle = Handle::open(key, 0).ok()?;
+    // SAFETY: дескриптор действителен.
+    Some(unsafe { GetPriorityClass(handle.0) }).filter(|p| *p != 0)
+}
+
+pub fn set_priority(key: ProcKey, class: u32) -> Result<(), String> {
+    let handle = Handle::open(key, PROCESS_SET_INFORMATION)?;
+    // SAFETY: дескриптор открыт с правом PROCESS_SET_INFORMATION.
+    if unsafe { SetPriorityClass(handle.0, class) } == 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+pub fn image_path(key: ProcKey) -> Option<String> {
+    let handle = Handle::open(key, 0).ok()?;
+    let mut buffer = vec![0u16; 1024];
+    let mut len = buffer.len() as u32;
+    // SAFETY: len равен размеру буфера в символах.
+    let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buffer.as_mut_ptr(), &mut len) };
+    (ok != 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
+}
+
+/// 32-битной программе на 64-битной Windows вместо System32 подставляют другую папку.
+/// Возвращает путь, по которому виден настоящий файл.
+pub fn native_path(path: &str) -> String {
+    let replaced = cfg!(target_pointer_width = "32")
+        && std::env::var_os("PROCESSOR_ARCHITEW6432").is_some();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    match replaced {
+        true => sysnative(path, &windir),
+        false => path.to_owned(),
+    }
+}
+
+fn sysnative(path: &str, windir: &str) -> String {
+    let system = format!("{windir}\\System32\\");
+    match path.get(..system.len()) {
+        Some(start) if start.eq_ignore_ascii_case(&system) => {
+            format!("{windir}\\Sysnative\\{}", &path[system.len()..])
+        }
+        _ => path.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    fn sleeper() -> Child {
+        Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn find(snapshot: &Snapshot, pid: u32) -> Option<&Process> {
+        snapshot.processes.iter().find(|p| p.key.pid == pid)
+    }
+
+    #[test]
+    fn raw_layout_matches_windows() {
+        let layout = [
+            std::mem::offset_of!(RawProcess, name_ptr),
+            std::mem::offset_of!(RawProcess, pid),
+            std::mem::offset_of!(RawProcess, read_bytes),
+            size_of::<RawProcess>(),
+        ];
+        let expected = match size_of::<usize>() {
+            8 => [0x40, 0x50, 0xE8, 0x100],
+            _ => [0x3C, 0x44, 0xA0, 0xB8],
+        };
+        assert_eq!(layout, expected);
+    }
+
+    #[test]
+    fn real_system_files_are_visible() {
+        let find = |path| sysnative(path, "C:\\Windows");
+        assert_eq!(find("c:\\windows\\system32\\a\\b.exe"), "C:\\Windows\\Sysnative\\a\\b.exe");
+        for other in ["C:\\Windows\\explorer.exe", "C:\\Windows\\System32", "D:\\Программа.exe", ""] {
+            assert_eq!(find(other), other);
+        }
+        // Эта программа есть только в настоящей папке, 32-битной копии у неё нет.
+        let windir = std::env::var("WINDIR").unwrap();
+        let path = native_path(&format!("{windir}\\System32\\smss.exe"));
+        assert!(std::path::Path::new(&path).is_file(), "{path}");
+    }
+
+    #[test]
+    fn measures_own_cpu_load() {
+        let mut collector = Collector::new();
+        collector.sample().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(600) {
+            std::hint::black_box(0);
+        }
+        let snapshot = collector.sample().unwrap();
+        let me = find(&snapshot, std::process::id()).unwrap();
+        let one_core = 100.0 / collector.cores as f32;
+        assert!(me.cpu > one_core * 0.5, "cpu = {}", me.cpu);
+        assert!(me.memory > 0 && me.threads > 0);
+        assert!(snapshot.cpu > 0.0 && snapshot.mem_used < snapshot.mem_total);
+    }
+
+    #[test]
+    fn measures_every_core() {
+        assert_eq!(size_of::<RawCore>(), 48);
+        let before = RawCore { idle: 100, kernel: 150, user: 50, ..Default::default() };
+        let after = RawCore { idle: 175, kernel: 235, user: 65, ..Default::default() };
+        assert_eq!(busy(&before, &after), 25.0);
+        assert_eq!(busy(&after, &after), 0.0);
+
+        let mut collector = Collector::new();
+        assert!(collector.sample().unwrap().cores.is_empty());
+        std::thread::sleep(Duration::from_millis(500));
+        let snapshot = collector.sample().unwrap();
+        assert_eq!(snapshot.cores.len(), collector.cores as usize);
+        assert!(snapshot.cores.iter().all(|c| (0.0..=100.0).contains(c)));
+        // Среднее по потокам — это общая загрузка; счётчики Windows обновляются не одновременно.
+        let average = snapshot.cores.iter().sum::<f32>() / snapshot.cores.len() as f32;
+        assert!((average - snapshot.cpu).abs() < 15.0, "{average} и {}", snapshot.cpu);
+    }
+
+    #[test]
+    fn terminates_only_the_exact_process() {
+        let mut child = sleeper();
+        let snapshot = Collector::new().sample().unwrap();
+        let key = find(&snapshot, child.id()).unwrap().key;
+
+        let reused = ProcKey { created: key.created + 1, ..key };
+        assert!(terminate(reused).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+
+        terminate(key).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        assert_eq!(terminate(key).unwrap_err(), ALREADY_GONE);
+    }
+
+    #[test]
+    fn changes_priority_and_reads_path() {
+        let mut child = sleeper();
+        let snapshot = Collector::new().sample().unwrap();
+        let key = find(&snapshot, child.id()).unwrap().key;
+        set_priority(key, 0x4000).unwrap();
+        assert_eq!(priority(key), Some(0x4000));
+        assert!(image_path(key).unwrap().to_lowercase().ends_with("ping.exe"));
+        terminate(key).unwrap();
+        child.wait().unwrap();
+    }
+}

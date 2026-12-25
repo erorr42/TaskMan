@@ -1,0 +1,350 @@
+//! Вкладки «Автозагрузка» и «Кто держит файл».
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use egui::{Align, Id, Label, Layout, RichText, Ui};
+use egui_extras::{Column, TableBuilder};
+
+use crate::icons::IconId;
+use crate::locks::{Check, Holder, Report};
+use crate::names::Names;
+use crate::sys::ProcKey;
+use crate::{App, Confirm, admin, autostart, icon, kill_button};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Processes,
+    Autostart,
+    Locks,
+}
+
+pub const TABS: [(Tab, &str); 3] = [
+    (Tab::Processes, "Процессы"),
+    (Tab::Autostart, "Автозагрузка"),
+    (Tab::Locks, "Кто держит файл"),
+];
+
+impl App {
+    pub fn tab_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        // Фон выбранной вкладки рисуется под надписями и переезжает от одной к другой.
+        let background = ui.painter().add(egui::Shape::Noop);
+        let mut chosen = egui::Rect::NOTHING;
+        ui.horizontal(|ui| {
+            for (tab, title) in TABS {
+                let visuals = ui.visuals();
+                let color = match self.tab == tab {
+                    true => visuals.selection.stroke.color,
+                    false => visuals.text_color(),
+                };
+                let label = RichText::new(title).color(color);
+                let response = ui.add(egui::Button::new(label).frame_when_inactive(false));
+                if response.clicked() {
+                    self.open_tab(tab);
+                }
+                if self.tab == tab {
+                    chosen = response.rect;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.admin_button(ui));
+        });
+        if self.moving {
+            let ctx = ui.ctx();
+            let side = |name, value| ctx.animate_value_with_time(Id::unique(name), value, 0.16);
+            chosen.min.x = side("tab_left", chosen.min.x);
+            chosen.max.x = side("tab_right", chosen.max.x);
+        }
+        let fill = ui.visuals().selection.bg_fill;
+        ui.painter().set(background, egui::Shape::rect_filled(chosen, 6.0, fill));
+        ui.add_space(2.0);
+    }
+
+    fn admin_button(&self, ui: &mut Ui) {
+        if self.is_admin {
+            ui.label(RichText::new("Администратор").weak());
+            return;
+        }
+        let waiting = self.restarting.load(Ordering::Relaxed);
+        let button = egui::Button::new("Перезапустить от имени администратора");
+        let hint = "Можно будет завершать больше системных процессов и отключать автозагрузку \
+                    для всех пользователей. Перетаскивание файлов в окно работать не будет.";
+        if ui.add_enabled(!waiting, button).on_hover_text(hint).clicked() {
+            self.restarting.store(true, Ordering::Relaxed);
+            let window = self.hwnd.load(Ordering::Relaxed);
+            let (errors, waiting) = (self.errors.0.clone(), Arc::clone(&self.restarting));
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                if let Err(error) = admin::restart(window) {
+                    let _ = errors.send(error);
+                }
+                waiting.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    pub fn open_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.tab_since = self.now;
+        }
+        self.tab = tab;
+        self.message = None;
+        if tab == Tab::Autostart {
+            self.autostart = autostart::list();
+        }
+    }
+
+    /// Файл можно бросить в окно на любой вкладке.
+    pub fn accept_dropped_file(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
+        if let Some(path) = dropped {
+            self.check_file(ctx, &path);
+        }
+        if let Some(check) = &mut self.check {
+            check.receive();
+        }
+    }
+
+    fn check_file(&mut self, ctx: &egui::Context, path: &Path) {
+        self.open_tab(Tab::Locks);
+        self.check = Some(Check::start(ctx, path, Duration::ZERO));
+    }
+
+    pub fn autostart_tab(&mut self, ui: &mut Ui) {
+        let on = self.autostart.iter().filter(|e| e.enabled).count();
+        ui.horizontal(|ui| {
+            ui.label(format!("Включено {on} из {}", self.autostart.len()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Обновить").clicked() {
+                    self.autostart = autostart::list();
+                }
+            });
+        });
+        ui.label(RichText::new("Снятая галочка отключает запуск вместе с Windows. Сама программа не удаляется.").weak());
+        ui.add_space(6.0);
+
+        self.icons.set_scale(ui.ctx().pixels_per_point());
+        let mut toggled = None;
+        let mut missing = Vec::new();
+        TableBuilder::new(ui)
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .auto_shrink(false)
+            .column(Column::exact(260.0).clip(true))
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(140.0))
+            .header(24.0, |mut header| {
+                for title in ["Программа", "Что запускается", "Для кого"] {
+                    header.col(|ui| {
+                        ui.add(Label::new(RichText::new(title).strong()).selectable(false));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(28.0, self.autostart.len(), |mut line| {
+                    let index = line.index();
+                    let entry = &self.autostart[index];
+                    line.col(|ui| {
+                        let mut enabled = entry.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            toggled = Some((index, enabled));
+                        }
+                        let file = entry.file.as_deref().unwrap_or(Path::new(""));
+                        let id = IconId::File(Arc::from(file));
+                        icon(ui, self.icons.get(&id));
+                        if !self.icons.is_requested(&id) {
+                            missing.push(id);
+                        }
+                        let name = RichText::new(&entry.name);
+                        let name = if entry.enabled { name } else { name.weak() };
+                        ui.add(Label::new(name).selectable(false).truncate());
+                    });
+                    line.col(|ui| {
+                        let command = RichText::new(&entry.command).weak();
+                        ui.add(Label::new(command).selectable(false).truncate());
+                    });
+                    line.col(|ui| {
+                        let who = if entry.for_all_users { "все пользователи" } else { "только вы" };
+                        ui.add(Label::new(who).selectable(false));
+                    });
+                });
+            });
+        self.icons.request(missing);
+
+        if let Some((index, enabled)) = toggled {
+            let entry = &self.autostart[index];
+            let state = if enabled { "включена" } else { "отключена" };
+            self.message = Some(match autostart::set_enabled(entry, enabled) {
+                Ok(()) => (true, format!("{}: автозагрузка {state}", entry.name)),
+                Err(error) => (false, format!("{}: {error}", entry.name)),
+            });
+            // Показываем то, что действительно записано в системе.
+            self.autostart = autostart::list();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub fn locks_tab(&mut self, ui: &mut Ui) {
+        let Some(check) = &self.check else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                if self.is_admin {
+                    ui.label(RichText::new("Здесь перетаскивание не работает").size(20.0));
+                    ui.add_space(6.0);
+                    let text = "Windows запрещает его программам с правами администратора. \
+                                Закройте программу и запустите её как обычно.";
+                    ui.label(RichText::new(text).weak());
+                    return;
+                }
+                ui.label(RichText::new("Перетащите сюда файл, папку или ярлык").size(20.0));
+                ui.add_space(6.0);
+                ui.label(RichText::new("Покажу, какой процесс мешает их удалить").weak());
+            });
+            return;
+        };
+        let path = check.path.clone();
+        ui.add(Label::new(RichText::new(path.display().to_string()).strong()).truncate());
+        ui.add_space(4.0);
+        let report = match &check.report {
+            None => {
+                ui.label("Проверяю…");
+                return;
+            }
+            Some(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, format!("Не удалось проверить: {error}"));
+                return;
+            }
+            Some(Ok(report)) => report,
+        };
+
+        let mut again = false;
+        let mut kill: Option<Vec<(ProcKey, String)>> = None;
+        ui.horizontal(|ui| {
+            let text = match report.holders.len() {
+                0 => "Свободно: ни один процесс не мешает".to_owned(),
+                n => format!("Мешают процессы: {n}"),
+            };
+            ui.label(text);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                again = ui.button("Проверить снова").clicked();
+                if report.holders.len() > 1 && ui.add(kill_button("Завершить все", true)).clicked() {
+                    kill = Some(report.holders.iter().map(|h| (h.key, title(&self.names, h))).collect());
+                }
+            });
+        });
+        for note in notes(report) {
+            ui.label(RichText::new(note).weak());
+        }
+        ui.add_space(6.0);
+        self.icons.set_scale(ui.ctx().pixels_per_point());
+        let mut missing = Vec::new();
+        if !report.holders.is_empty() {
+            TableBuilder::new(ui)
+                .id_salt(Id::unique("holders"))
+                .striped(true)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .auto_shrink(false)
+                .column(Column::exact(230.0).clip(true))
+                .column(Column::exact(70.0))
+                .column(Column::remainder().at_least(150.0).clip(true))
+                .column(Column::exact(100.0))
+                .header(24.0, |mut header| {
+                    for title in ["Процесс", "PID", "Что открыто", ""] {
+                        header.col(|ui| {
+                            ui.add(Label::new(RichText::new(title).strong()).selectable(false));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(30.0, report.holders.len(), |mut line| {
+                        let holder = &report.holders[line.index()];
+                        line.col(|ui| {
+                            let id = IconId::Process(holder.key);
+                            icon(ui, self.icons.get(&id));
+                            if !self.icons.is_requested(&id) {
+                                missing.push(id);
+                            }
+                            let name = title(&self.names, holder);
+                            let label = Label::new(&name).selectable(false).truncate();
+                            let label = ui.add(label);
+                            if name != holder.name {
+                                label.on_hover_text(&holder.name);
+                            }
+                        });
+                        line.col(|ui| {
+                            ui.add(Label::new(holder.key.pid.to_string()).selectable(false));
+                        });
+                        line.col(|ui| {
+                            let text = opened(&path, &holder.file, holder.files);
+                            ui.add(Label::new(RichText::new(text).weak()).selectable(false).truncate());
+                        });
+                        line.col(|ui| {
+                            if ui.add(kill_button("Завершить", true)).clicked() {
+                                kill = Some(vec![(holder.key, title(&self.names, holder))]);
+                            }
+                        });
+                    });
+                });
+        }
+        self.icons.request(missing);
+
+        if let Some(targets) = kill {
+            let title = match &targets[..] {
+                [(key, name)] => format!("Завершить {name} (PID {})?", key.pid),
+                many => format!("Завершить все мешающие процессы? Всего: {}", many.len()),
+            };
+            self.confirm = Some(Confirm { title, targets });
+        }
+        if again {
+            self.message = None;
+            self.recheck(ui.ctx());
+        }
+    }
+
+    /// Повторяет проверку того же файла, например после завершения процесса.
+    pub fn recheck(&mut self, ctx: &egui::Context) {
+        if let Some(check) = &self.check {
+            let path = check.path.clone();
+            self.check = Some(Check::start(ctx, &path, Duration::from_millis(300)));
+        }
+    }
+}
+
+fn title(names: &Names, holder: &Holder) -> String {
+    names.get(holder.key).map_or_else(|| holder.name.clone(), |name| name.to_string())
+}
+
+fn notes(report: &Report) -> Vec<String> {
+    let mut notes = Vec::new();
+    if report.skipped > 0 {
+        notes.push(format!(
+            "Не удалось проверить: {}. Возможно, нужны права администратора.",
+            report.skipped
+        ));
+    }
+    if report.truncated {
+        notes.push(format!("Папка очень большая, проверена только часть: {}.", report.checked));
+    }
+    if report.holders.is_empty() && report.skipped == 0 {
+        notes.push(
+            "Если удалить всё равно не получается, скорее всего, не хватает прав администратора.".into(),
+        );
+    }
+    notes
+}
+
+/// Путь внутри проверяемой папки и число остальных открытых файлов.
+fn opened(root: &Path, file: &Path, files: usize) -> String {
+    let short = match file.strip_prefix(root) {
+        Ok(inner) if !inner.as_os_str().is_empty() => inner.display().to_string(),
+        _ if file.is_dir() => "сама папка".into(),
+        _ => "сам файл".into(),
+    };
+    match files {
+        0 | 1 => short,
+        n => format!("{short} и ещё {}", n - 1),
+    }
+}
