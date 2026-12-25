@@ -8,11 +8,12 @@ use std::time::Duration;
 use egui::{Align, Id, Label, Layout, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
+use crate::autostart::{Entry, Loader};
 use crate::icons::IconId;
 use crate::locks::{Check, Holder, Report};
 use crate::names::Names;
 use crate::sys::ProcKey;
-use crate::{App, Confirm, admin, autostart, icon, kill_button};
+use crate::{App, Confirm, admin, icon, kill_button};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -43,7 +44,7 @@ impl App {
                 let label = RichText::new(title).color(color);
                 let response = ui.add(egui::Button::new(label).frame_when_inactive(false));
                 if response.clicked() {
-                    self.open_tab(tab);
+                    self.open_tab(ui.ctx(), tab);
                 }
                 if self.tab == tab {
                     chosen = response.rect;
@@ -86,14 +87,31 @@ impl App {
         }
     }
 
-    pub fn open_tab(&mut self, tab: Tab) {
+    pub fn open_tab(&mut self, ctx: &egui::Context, tab: Tab) {
         if self.tab != tab {
             self.tab_since = self.now;
         }
         self.tab = tab;
         self.message = None;
         if tab == Tab::Autostart {
-            self.autostart = autostart::list();
+            self.ask_autostart(ctx, None);
+        }
+    }
+
+    fn ask_autostart(&mut self, ctx: &egui::Context, change: Option<(Entry, bool)>) {
+        self.loader.get_or_insert_with(|| Loader::start(ctx.clone())).request(change);
+    }
+
+    pub fn receive_autostart(&mut self) {
+        let Some(loader) = &mut self.loader else { return };
+        while let Some(loaded) = loader.receive() {
+            // Пока выполняются следующие просьбы, этот список уже устарел.
+            if !loader.is_waiting() {
+                self.autostart = loaded.entries;
+            }
+            if loaded.message.is_some() {
+                self.message = loaded.message;
+            }
         }
     }
 
@@ -109,21 +127,26 @@ impl App {
     }
 
     fn check_file(&mut self, ctx: &egui::Context, path: &Path) {
-        self.open_tab(Tab::Locks);
+        self.open_tab(ctx, Tab::Locks);
         self.check = Some(Check::start(ctx, path, Duration::ZERO));
     }
 
     pub fn autostart_tab(&mut self, ui: &mut Ui) {
         let on = self.autostart.iter().filter(|e| e.enabled).count();
         ui.horizontal(|ui| {
-            ui.label(format!("Включено {on} из {}", self.autostart.len()));
+            let waiting = self.loader.as_ref().is_some_and(Loader::is_waiting);
+            if self.autostart.is_empty() && waiting {
+                ui.label("Читаю список…");
+            } else {
+                ui.label(format!("Включено {on} из {}", self.autostart.len()));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Обновить").clicked() {
-                    self.autostart = autostart::list();
+                    self.ask_autostart(ui.ctx(), None);
                 }
             });
         });
-        ui.label(RichText::new("Снятая галочка отключает запуск вместе с Windows. Сама программа не удаляется.").weak());
+        ui.label(RichText::new("Снятая галочка отключает запуск вместе с Windows. Сама программа не удаляется. Задания самой Windows здесь не показаны.").weak());
         ui.add_space(6.0);
 
         self.icons.set_scale(ui.ctx().pixels_per_point());
@@ -133,11 +156,12 @@ impl App {
             .striped(true)
             .cell_layout(Layout::left_to_right(Align::Center))
             .auto_shrink(false)
-            .column(Column::exact(260.0).clip(true))
-            .column(Column::remainder().at_least(200.0).clip(true))
-            .column(Column::exact(140.0))
+            .column(Column::exact(230.0).clip(true))
+            .column(Column::remainder().at_least(100.0).clip(true))
+            .column(Column::exact(130.0))
+            .column(Column::exact(95.0))
             .header(24.0, |mut header| {
-                for title in ["Программа", "Что запускается", "Для кого"] {
+                for title in ["Программа", "Что запускается", "Для кого", "Откуда"] {
                     header.col(|ui| {
                         ui.add(Label::new(RichText::new(title).strong()).selectable(false));
                     });
@@ -166,23 +190,20 @@ impl App {
                         let command = RichText::new(&entry.command).weak();
                         ui.add(Label::new(command).selectable(false).truncate());
                     });
-                    line.col(|ui| {
-                        let who = if entry.for_all_users { "все пользователи" } else { "только вы" };
-                        ui.add(Label::new(who).selectable(false));
-                    });
+                    for text in [entry.who, entry.place] {
+                        line.col(|ui| {
+                            ui.add(Label::new(text).selectable(false));
+                        });
+                    }
                 });
             });
         self.icons.request(missing);
 
         if let Some((index, enabled)) = toggled {
-            let entry = &self.autostart[index];
-            let state = if enabled { "включена" } else { "отключена" };
-            self.message = Some(match autostart::set_enabled(entry, enabled) {
-                Ok(()) => (true, format!("{}: автозагрузка {state}", entry.name)),
-                Err(error) => (false, format!("{}: {error}", entry.name)),
-            });
-            // Показываем то, что действительно записано в системе.
-            self.autostart = autostart::list();
+            // Галочка меняется сразу, а потом список покажет, что действительно записано в системе.
+            let entry = self.autostart[index].clone();
+            self.autostart[index].enabled = enabled;
+            self.ask_autostart(ui.ctx(), Some((entry, enabled)));
             ui.ctx().request_repaint();
         }
     }

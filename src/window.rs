@@ -9,11 +9,12 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, HDC, ReleaseDC, SetDIBitsToDevice,
+    BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetMonitorInfoW, HDC,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SetDIBitsToDevice,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetSystemMetrics, SM_CXICON, SM_CXSMICON,
-    SYSTEM_METRICS_INDEX, SetWindowLongPtrW, WM_ERASEBKGND, WNDPROC,
+    SW_SHOWMAXIMIZED, SYSTEM_METRICS_INDEX, SetWindowLongPtrW, ShowWindow, WM_ERASEBKGND, WNDPROC,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -28,7 +29,9 @@ use crate::shell;
 
 pub struct Settings {
     pub title: &'static str,
+    /// Размер не развёрнутого окна.
     pub size: [f64; 2],
+    pub maximized: bool,
     pub min_size: [f64; 2],
     /// Номер значка в ресурсах exe.
     pub icon: u16,
@@ -70,13 +73,14 @@ struct Open {
     whole: Instant,
 }
 
-/// Показывает окно и работает, пока его не закроют. Возвращает последний размер окна.
+/// Показывает окно и работает, пока его не закроют. Возвращает последний размер окна
+/// и было ли оно развёрнуто.
 pub fn run(
     settings: Settings,
     ctx: egui::Context,
     on_open: impl FnOnce(isize) + 'static,
     ui: impl FnMut(&mut egui::Ui),
-) -> Result<[f64; 2], winit::error::EventLoopError> {
+) -> Result<([f64; 2], bool), winit::error::EventLoopError> {
     let event_loop = EventLoop::<Repaint>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     ctx.set_request_repaint_callback(move |info| {
@@ -97,7 +101,7 @@ pub fn run(
         modifiers: ModifiersState::empty(),
     };
     event_loop.run_app(&mut runner)?;
-    Ok(runner.settings.size)
+    Ok((runner.settings.size, runner.settings.maximized))
 }
 
 impl<F: FnMut(&mut egui::Ui)> Runner<F> {
@@ -117,18 +121,28 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
     fn redraw(&mut self) {
         let ours = std::mem::take(&mut self.ours);
         let Some(open) = &mut self.open else { return };
-        let size = open.window.inner_size();
+        let mut size = open.window.inner_size();
         // У свёрнутого окна нулевой размер: рисовать нечего.
         if size.width == 0 || size.height == 0 {
             return;
         }
         // Развёрнутое окно должно помнить обычный размер, а не размер экрана.
-        if open.shown && !open.window.is_maximized() {
-            self.settings.size = size.to_logical::<f64>(open.window.scale_factor()).into();
+        if open.shown {
+            self.settings.maximized = open.window.is_maximized();
+            if !self.settings.maximized {
+                self.settings.size = size.to_logical::<f64>(open.window.scale_factor()).into();
+            }
         }
         // Кадр сразу после открытия окна не задерживаем.
         self.last_frame = open.shown.then(Instant::now);
-        let input = open.input.take_egui_input(&open.window);
+        let mut input = open.input.take_egui_input(&open.window);
+        if !open.shown && self.settings.maximized {
+            // Первый кадр готовится заранее, сразу в размере будущего развёрнутого окна.
+            size = maximized_size(&open.window, open.hwnd).unwrap_or(size);
+            let points = size.to_logical::<f32>(open.window.scale_factor());
+            let points = egui::vec2(points.width, points.height);
+            input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points));
+        }
         let mut output = self.ctx.run_ui(input, &mut self.ui);
         for command in &output.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = command {
@@ -148,7 +162,7 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
             open.shown = true;
             // Без анимации открытия список виден сразу, а не после плавного проявления.
             allow_animation(open.hwnd, false);
-            show_with_content(&open.window, open.hwnd, &open.canvas);
+            show_with_content(&open.window, open.hwnd, &open.canvas, self.settings.maximized);
             allow_animation(open.hwnd, true);
         }
         // Обычно выводим только то, что изменилось. Раз в полсекунды и по просьбе Windows — всё:
@@ -298,6 +312,22 @@ fn allow_animation(hwnd: isize, allow: bool) {
     }
 }
 
+/// Размер содержимого окна, если его развернуть: рабочая область экрана без заголовка.
+fn maximized_size(window: &Window, hwnd: isize) -> Option<PhysicalSize<u32>> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: размер структуры заполнен, как требует функция.
+    let ok = unsafe {
+        let monitor = MonitorFromWindow(hwnd as HWND, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info)
+    };
+    let (outer, inner) = (window.outer_size(), window.inner_size());
+    // Рамка по бокам и снизу одинаковая, у развёрнутого окна она уходит за край экрана.
+    let title = (outer.height - inner.height).saturating_sub(outer.width - inner.width);
+    let work = info.rcWork;
+    let height = ((work.bottom - work.top) as u32).checked_sub(title)?;
+    (ok != 0).then(|| PhysicalSize::new((work.right - work.left) as u32, height))
+}
+
 thread_local! {
     /// Прежний обработчик окна и готовый кадр. Заполнено только на время показа окна.
     static OPENING: Cell<Option<(WNDPROC, *const Canvas)>> = const { Cell::new(None) };
@@ -305,18 +335,25 @@ thread_local! {
 
 /// Показ окна занимает у Windows около 20 мс, и всё это время оно уже видно.
 /// Поэтому кадр выводится изнутри показа, когда система просит закрасить фон.
-fn show_with_content(window: &Window, hwnd: isize, canvas: &Canvas) {
+fn show_with_content(window: &Window, hwnd: isize, canvas: &Canvas, maximized: bool) {
     // SAFETY: окно принадлежит этому потоку, обработчик имеет нужную сигнатуру,
     // а winit возвращается на место сразу после показа. canvas живёт дольше вызова.
     unsafe {
         let ours = first_paint as *const () as usize;
         let previous = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, ours as _);
-        if previous == 0 {
+        let show = || {
+            if maximized {
+                // winit умеет разворачивать только видимое окно, было бы заметно мигание.
+                ShowWindow(hwnd as HWND, SW_SHOWMAXIMIZED);
+            }
             window.set_visible(true);
+        };
+        if previous == 0 {
+            show();
             return;
         }
         OPENING.set(Some((std::mem::transmute::<usize, WNDPROC>(previous as usize), canvas)));
-        window.set_visible(true);
+        show();
         SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, previous);
         OPENING.set(None);
     }

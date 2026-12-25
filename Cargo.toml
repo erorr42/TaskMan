@@ -13,6 +13,12 @@ egui-winit = { version = "0.38.1", default-features = false }
 egui_extras = { version = "0.38.1", default-features = false }
 raw-window-handle = "0.6"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Variant",
+] }
 windows-sys = { version = "0.101.0", features = [
     "Wdk_Graphics_Direct3D",
     "Wdk_Storage_FileSystem",
@@ -26,6 +32,7 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Security",
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Environment",

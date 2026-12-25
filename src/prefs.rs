@@ -9,6 +9,7 @@ pub const MIN_SIZE: [f64; 2] = [640.0, 400.0];
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
     pub size: [f64; 2],
+    pub maximized: bool,
     pub sort: SortBy,
     pub descending: bool,
     pub mode: Mode,
@@ -20,6 +21,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             size: [900.0, 680.0],
+            maximized: false,
             sort: SortBy::Cpu,
             descending: true,
             mode: Mode::Groups,
@@ -65,6 +67,7 @@ fn parse(text: &str) -> Prefs {
         match key.trim() {
             "width" => prefs.size[0] = side(0).unwrap_or(prefs.size[0]),
             "height" => prefs.size[1] = side(1).unwrap_or(prefs.size[1]),
+            "maximized" => prefs.maximized = value.parse().unwrap_or(prefs.maximized),
             "sort" => prefs.sort = find(&SORTS, value).unwrap_or(prefs.sort),
             "descending" => prefs.descending = value.parse().unwrap_or(prefs.descending),
             "mode" => prefs.mode = find(&MODES, value).unwrap_or(prefs.mode),
@@ -79,8 +82,8 @@ fn to_text(prefs: &Prefs) -> String {
     let sort = SORTS.iter().find(|(s, _)| *s == prefs.sort).map_or("", |(_, name)| name);
     let mode = MODES.iter().find(|(m, _)| *m == prefs.mode).map_or("", |(_, name)| name);
     format!(
-        "width={:.0}\nheight={:.0}\nsort={sort}\ndescending={}\nmode={mode}\ncores={}\n",
-        prefs.size[0], prefs.size[1], prefs.descending, prefs.cores
+        "width={:.0}\nheight={:.0}\nmaximized={}\nsort={sort}\ndescending={}\nmode={mode}\ncores={}\n",
+        prefs.size[0], prefs.size[1], prefs.maximized, prefs.descending, prefs.cores
     )
 }
 
@@ -99,7 +102,7 @@ mod tests {
         assert_eq!(load(&file), Prefs::default());
         for (sort, _) in SORTS {
             for (mode, _) in MODES {
-                let prefs = Prefs { size: [1000.0, 700.0], sort, descending: false, mode, cores: true };
+                let prefs = Prefs { size: [1000.0, 700.0], maximized: true, sort, descending: false, mode, cores: true };
                 save(&file, &prefs).unwrap();
                 assert_eq!(load(&file), prefs);
             }

@@ -15,8 +15,10 @@ mod prefs;
 mod raster;
 mod shell;
 mod shortcut;
+mod store;
 mod sys;
 mod tabs;
+mod tasks;
 mod tray;
 mod window;
 
@@ -70,10 +72,11 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     app.is_admin = is_admin;
     use_windows_font(&ctx);
     use_style(&ctx, app.animate);
-    let size = window::run(
+    let (size, maximized) = window::run(
         window::Settings {
             title: if is_admin { "Диспетчер процессов (администратор)" } else { "Диспетчер процессов" },
             size: saved.size,
+            maximized: saved.maximized,
             min_size: prefs::MIN_SIZE,
             icon: 1,
         },
@@ -86,7 +89,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     }
     if let Some(file) = &file {
         // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
-        let _ = prefs::save(file, &app.prefs(size));
+        let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
     }
     Ok(())
 }
@@ -236,6 +239,7 @@ struct App {
     hwnd: Arc<AtomicIsize>,
     tab: Tab,
     autostart: Vec<autostart::Entry>,
+    loader: Option<autostart::Loader>,
     check: Option<locks::Check>,
     details: Option<details::Details>,
     /// Чьи подробности открыть в этом кадре.
@@ -293,6 +297,7 @@ impl App {
             hwnd: Arc::default(),
             tab: Tab::Processes,
             autostart: Vec::new(),
+            loader: None,
             check: None,
             details: None,
             show_details: None,
@@ -310,6 +315,7 @@ impl App {
     fn prefs(&self, size: [f64; 2]) -> Prefs {
         Prefs {
             size,
+            maximized: false,
             sort: self.sort,
             descending: self.descending,
             mode: self.mode,
@@ -341,6 +347,7 @@ impl App {
                 Err(error) => self.message = Some((false, error)),
             }
         }
+        self.receive_autostart();
         self.icons.receive();
         if self.names.receive() {
             self.names.apply(&mut self.snapshot.processes);

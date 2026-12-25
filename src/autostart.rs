@@ -1,18 +1,19 @@
-//! Автозагрузка: реестр (`Run`) и папки «Автозагрузка».
+//! Автозагрузка: реестр (`Run`), папки «Автозагрузка», приложения Store и Планировщик.
 //!
-//! Программа отключается так же, как в диспетчере Windows: запись остаётся на месте,
+//! Обычная программа отключается так же, как в диспетчере Windows: запись остаётся на месте,
 //! а отметка ставится в `StartupApproved`. Поэтому включить её обратно можно в любой момент.
 
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, MAX_PATH};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
-    REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY, REG_DWORD,
+    REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -20,20 +21,31 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
-use crate::{shortcut, sys};
+use crate::{shortcut, store, sys, tasks};
 
 const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved";
 
 /// Иначе 32-битной программе Windows показала бы другую часть реестра.
 const VIEW: u32 = KEY_WOW64_64KEY;
 
+pub const ONLY_YOU: &str = "только вы";
+pub const EVERYONE: &str = "все пользователи";
+pub const NEED_ADMIN: &str = "запустите диспетчер от имени администратора";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Root {
+pub enum Root {
     User,
     Machine,
 }
 
 impl Root {
+    fn who(self) -> &'static str {
+        match self {
+            Self::User => ONLY_YOU,
+            Self::Machine => EVERYONE,
+        }
+    }
+
     fn key(self) -> HKEY {
         match self {
             Self::User => HKEY_CURRENT_USER,
@@ -49,14 +61,83 @@ pub struct Entry {
     /// Файл программы, если его удалось определить.
     pub file: Option<PathBuf>,
     pub enabled: bool,
-    pub for_all_users: bool,
-    root: Root,
-    /// Где хранится отметка о включении и под каким именем.
-    approved_key: String,
-    approved_name: String,
+    pub who: &'static str,
+    /// Откуда запись, для показа.
+    pub place: &'static str,
+    pub source: Source,
 }
 
-pub fn list() -> Vec<Entry> {
+/// Где меняется отметка о включении.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// Раздел `StartupApproved` и имя записи в нём.
+    Approved { root: Root, key: String, name: String },
+    /// Раздел приложения Store.
+    Store(String),
+    /// Путь задания.
+    Task(String),
+}
+
+/// Что изменилось после очередной просьбы.
+pub struct Loaded {
+    pub entries: Vec<Entry>,
+    /// Удача или ошибка и текст для пользователя.
+    pub message: Option<(bool, String)>,
+}
+
+/// Читает и меняет автозагрузку в фоне: Планировщик отвечает не сразу.
+pub struct Loader {
+    ask: Sender<Option<(Entry, bool)>>,
+    done: Receiver<Loaded>,
+    waiting: usize,
+}
+
+impl Loader {
+    pub fn start(ctx: egui::Context) -> Self {
+        let (ask, requests) = channel::<Option<(Entry, bool)>>();
+        let (answer, done) = channel();
+        std::thread::spawn(move || {
+            for request in requests {
+                let message = request.map(|(entry, enabled)| toggle(&entry, enabled));
+                let (entries, error) = list();
+                let message = message.or(error.map(|e| (false, e)));
+                if answer.send(Loaded { entries, message }).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        Self { ask, done, waiting: 0 }
+    }
+
+    /// Просьбы выполняются по очереди; без записи список просто читается заново.
+    pub fn request(&mut self, change: Option<(Entry, bool)>) {
+        if self.ask.send(change).is_ok() {
+            self.waiting += 1;
+        }
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.waiting > 0
+    }
+
+    pub fn receive(&mut self) -> Option<Loaded> {
+        let loaded = self.done.try_recv().ok()?;
+        self.waiting -= 1;
+        Some(loaded)
+    }
+}
+
+fn toggle(entry: &Entry, enabled: bool) -> (bool, String) {
+    let state = if enabled { "включена" } else { "отключена" };
+    match set_enabled(entry, enabled) {
+        Ok(()) => (true, format!("{}: автозагрузка {state}", entry.name)),
+        Err(error) => (false, format!("{}: {error}", entry.name)),
+    }
+}
+
+/// Все записи и ошибка, если часть их прочитать не удалось.
+fn list() -> (Vec<Entry>, Option<String>) {
     const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN32: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
     let mut entries = Vec::new();
@@ -72,12 +153,18 @@ pub fn list() -> Vec<Entry> {
             entries.extend(from_folder(root, &folder, &format!("{APPROVED}\\StartupFolder")));
         }
     }
+    entries.extend(store::list());
+    let error = tasks::list().map(|tasks| entries.extend(tasks)).err();
     entries.sort_by_cached_key(|e| e.name.to_lowercase());
-    entries
+    (entries, error)
 }
 
-pub fn set_enabled(entry: &Entry, enabled: bool) -> Result<(), String> {
-    let key = Key::create(entry.root.key(), &entry.approved_key)?;
+fn set_enabled(entry: &Entry, enabled: bool) -> Result<(), String> {
+    let (root, key, name) = match &entry.source {
+        Source::Approved { root, key, name } => (root, key, name),
+        Source::Store(path) => return store::set_enabled(path, enabled),
+        Source::Task(path) => return tasks::set_enabled(path, enabled),
+    };
     // Формат Windows: чётный первый байт — включено, нечётный — отключено,
     // с пятого байта — время отключения.
     let mut data = [0u8; 12];
@@ -87,11 +174,7 @@ pub fn set_enabled(entry: &Entry, enabled: bool) -> Result<(), String> {
         let filetime = since_unix.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
         data[4..].copy_from_slice(&filetime.to_le_bytes());
     }
-    let name = wide(&entry.approved_name);
-    // SAFETY: имя завершено нулём, размер данных совпадает с буфером.
-    check(unsafe {
-        RegSetValueExW(key.0, name.as_ptr(), 0, REG_BINARY, data.as_ptr(), data.len() as u32)
-    })
+    Key::create(root.key(), key)?.set(name, REG_BINARY, &data)
 }
 
 fn from_registry(root: Root, run: &str, approved_key: &str) -> Vec<Entry> {
@@ -101,10 +184,9 @@ fn from_registry(root: Root, run: &str, approved_key: &str) -> Vec<Entry> {
         .map(|(name, command)| Entry {
             file: program(&command),
             enabled: is_enabled(root, approved_key, &name),
-            for_all_users: root == Root::Machine,
-            root,
-            approved_key: approved_key.to_owned(),
-            approved_name: name.clone(),
+            who: root.who(),
+            place: "реестр",
+            source: Source::Approved { root, key: approved_key.to_owned(), name: name.clone() },
             name: if name.is_empty() { "(без имени)".into() } else { name },
             command,
         })
@@ -125,10 +207,9 @@ fn from_folder(root: Root, folder: &Path, approved_key: &str) -> Vec<Entry> {
                 command: target.display().to_string(),
                 file: Some(target),
                 enabled: is_enabled(root, approved_key, &file_name),
-                for_all_users: root == Root::Machine,
-                root,
-                approved_key: approved_key.to_owned(),
-                approved_name: file_name,
+                who: root.who(),
+                place: "папка",
+                source: Source::Approved { root, key: approved_key.to_owned(), name: file_name },
             }
         })
         .collect()
@@ -142,7 +223,7 @@ fn is_enabled(root: Root, approved_key: &str, name: &str) -> bool {
 }
 
 /// Файл программы из командной строки: `"C:\a b\x.exe" -arg`, `C:\a b\x.exe -arg`, `x.exe`.
-fn program(command: &str) -> Option<PathBuf> {
+pub fn program(command: &str) -> Option<PathBuf> {
     let command = command.trim();
     let path = if let Some(rest) = command.strip_prefix('"') {
         rest.split('"').next()?
@@ -171,7 +252,7 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
-fn expand(text: &str) -> String {
+pub fn expand(text: &str) -> String {
     const FOLDER: &str = "%programfiles%";
     let mut text = text.to_owned();
     // 32-битной программе на 64-битной Windows под этим именем дают папку с пометкой (x86).
@@ -192,29 +273,29 @@ fn expand(text: &str) -> String {
     String::from_utf16_lossy(&buffer[..length - 1])
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
 fn check(code: u32) -> Result<(), String> {
     match code {
         ERROR_SUCCESS => Ok(()),
-        ERROR_ACCESS_DENIED => Err("запустите диспетчер от имени администратора".into()),
+        ERROR_ACCESS_DENIED => Err(NEED_ADMIN.into()),
         _ => Err(sys::describe(code)),
     }
 }
 
-struct Key(HKEY);
+pub struct Key(HKEY);
 
 impl Key {
-    fn open(root: HKEY, path: &str) -> Option<Self> {
+    pub fn open(root: HKEY, path: &str) -> Option<Self> {
         let mut key = null_mut();
         // SAFETY: путь завершён нулём, key — локальная переменная.
         let code = unsafe { RegOpenKeyExW(root, wide(path).as_ptr(), 0, KEY_READ | VIEW, &mut key) };
         (code == ERROR_SUCCESS).then_some(Self(key))
     }
 
-    fn create(root: HKEY, path: &str) -> Result<Self, String> {
+    pub fn create(root: HKEY, path: &str) -> Result<Self, String> {
         let mut key = null_mut();
         // SAFETY: путь завершён нулём, необязательные параметры пусты.
         check(unsafe {
@@ -275,21 +356,80 @@ impl Key {
         result
     }
 
-    fn first_byte(&self, name: &str) -> Option<u8> {
-        let mut data = [0u8; MAX_PATH as usize];
-        let mut size = data.len() as u32;
+    pub fn subkeys(&self) -> Vec<String> {
+        let mut result = Vec::new();
+        // Имя раздела не бывает длиннее 255 символов.
+        let mut name = [0u16; 256];
+        for index in 0.. {
+            let mut length = name.len() as u32;
+            // SAFETY: длина равна размеру буфера, остальные сведения не нужны.
+            let code = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut length,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if code != ERROR_SUCCESS {
+                break;
+            }
+            result.push(String::from_utf16_lossy(&name[..length as usize]));
+        }
+        result
+    }
+
+    fn value(&self, name: &str) -> Option<(u32, Vec<u8>)> {
+        let mut data = vec![0u8; 4096];
+        let (mut size, mut kind) = (data.len() as u32, 0);
         // SAFETY: имя завершено нулём, size равен размеру буфера.
         let code = unsafe {
             RegQueryValueExW(
                 self.0,
                 wide(name).as_ptr(),
                 null(),
-                null_mut(),
+                &mut kind,
                 data.as_mut_ptr(),
                 &mut size,
             )
         };
-        (code == ERROR_SUCCESS && size > 0).then_some(data[0])
+        data.truncate(size as usize);
+        (code == ERROR_SUCCESS).then_some((kind, data))
+    }
+
+    fn first_byte(&self, name: &str) -> Option<u8> {
+        self.value(name)?.1.first().copied()
+    }
+
+    pub fn number(&self, name: &str) -> Option<u32> {
+        match self.value(name)? {
+            (REG_DWORD, data) => Some(u32::from_le_bytes(data.try_into().ok()?)),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self, name: &str) -> Option<String> {
+        let (REG_SZ, data) = self.value(name)? else { return None };
+        let text: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .take_while(|&c| c != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&text))
+    }
+
+    pub fn set(&self, name: &str, kind: u32, data: &[u8]) -> Result<(), String> {
+        let name = wide(name);
+        // SAFETY: имя завершено нулём, размер данных совпадает с буфером.
+        check(unsafe {
+            RegSetValueExW(self.0, name.as_ptr(), 0, kind, data.as_ptr(), data.len() as u32)
+        })
     }
 }
 
@@ -301,12 +441,18 @@ impl Drop for Key {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use windows_sys::Win32::System::Registry::RegDeleteTreeW;
 
     /// Свой раздел реестра на время теста: настоящая автозагрузка не меняется.
-    struct Sandbox(String);
+    pub struct Sandbox(pub String);
+
+    impl Sandbox {
+        pub fn new(name: &str) -> Self {
+            Self(format!("Software\\taskman-test-{name}-{}", std::process::id()))
+        }
+    }
 
     impl Drop for Sandbox {
         fn drop(&mut self) {
@@ -324,7 +470,7 @@ mod tests {
 
     #[test]
     fn disables_and_enables_like_windows() {
-        let sandbox = Sandbox(format!("Software\\taskman-test-{}", std::process::id()));
+        let sandbox = Sandbox::new("run");
         let run = format!("{}\\Run", sandbox.0);
         let approved = format!("{}\\Approved", sandbox.0);
         let key = Key::create(HKEY_CURRENT_USER, &run).unwrap();
@@ -359,7 +505,9 @@ mod tests {
 
     #[test]
     fn reads_real_entries_without_changes() {
-        for entry in list() {
+        let (entries, error) = list();
+        assert_eq!(error, None);
+        for entry in entries {
             assert!(!entry.name.is_empty() && !entry.command.is_empty());
         }
     }

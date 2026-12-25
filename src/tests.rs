@@ -520,7 +520,9 @@ fn autostart_tab_lists_entries() {
     let mut h = Harness::new(fake());
     h.click("Автозагрузка");
     // Только просмотр: настоящие галочки тест не трогает.
+    h.wait_for("Включено");
     assert!(h.shows(&format!("из {}", h.app.autostart.len())));
+    assert!(h.shows("Откуда"));
     if let Some(entry) = h.app.autostart.first() {
         assert!(h.shows(&entry.name));
     }
