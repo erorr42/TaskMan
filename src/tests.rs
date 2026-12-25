@@ -465,12 +465,16 @@ fn top_buttons_change_view_and_are_remembered() {
     h.press("pin");
     let top = egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop);
     assert!(h.commands.contains(&top));
+    assert!(!h.app.prefs([900.0, 680.0]).overlay);
+    h.press("overlay");
     let saved = h.app.prefs([900.0, 680.0]);
-    assert!(saved.on_top && !saved.graphs);
+    assert!(saved.on_top && !saved.graphs && saved.overlay);
     let mut next = Harness::new(fake());
     next.app.use_prefs(&saved);
     next.settle();
     assert!(!next.shows("Процессор") && next.app.on_top);
+    next.press("overlay");
+    assert!(!next.app.prefs([900.0, 680.0]).overlay);
     next.press("graphs");
     assert!(next.shows("Процессор"));
 }
@@ -482,7 +486,7 @@ fn caption_leaves_buttons_alone() {
     let caption = |h: &Harness| h.ctx.data(|d| d.get_temp::<title::Caption>(title::Caption::id())).unwrap();
     let c = caption(&h);
     let solid = |c: &title::Caption, at: Pos2| c.buttons.iter().any(|b| b.contains(at));
-    for id in ["close", "maximize", "minimize", "admin", "pin", "graphs", "columns"] {
+    for id in ["close", "maximize", "minimize", "admin", "pin", "overlay", "graphs", "columns"] {
         let at = h.ctx.read_response(egui::Id::unique(id)).unwrap().rect.center();
         assert!(c.bar.contains(at) && solid(&c, at), "{id}");
     }
@@ -803,7 +807,7 @@ fn english_leaves_no_russian_text() {
     assert!(h.commands.contains(&title));
     assert!(h.shows("Processes: 3") && h.shows("Processor") && h.shows("100.0 MB"), "{:?}", h.texts);
     check(&h, &mut left);
-    for id in ["minimize", "maximize", "close", "admin", "pin", "graphs", "columns"] {
+    for id in ["minimize", "maximize", "close", "admin", "pin", "overlay", "graphs", "columns"] {
         let at = h.ctx.read_response(egui::Id::unique(id)).unwrap().rect.center();
         h.frame(vec![Event::PointerMoved(at)]);
         for _ in 0..6 {

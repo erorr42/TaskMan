@@ -51,11 +51,11 @@ impl App {
         };
         let controls = [place(CONTROL + 2.0), place(CONTROL), place(CONTROL)];
         let line = place(9.0).center().x;
-        let tools = [place(TOOL), place(TOOL), place(TOOL), place(TOOL)];
+        let tools = [(); 5].map(|()| place(TOOL));
 
         let tabs = Rect::from_min_max(
             pos2(bar.left() + 40.0, bar.top()),
-            pos2(tools[3].left() - 4.0, bar.bottom()),
+            pos2(tools[4].left() - 4.0, bar.bottom()),
         );
         let builder = egui::UiBuilder::new()
             .max_rect(tabs)
@@ -76,7 +76,7 @@ impl App {
         ui.data_mut(|d| d.insert_temp(Caption::id(), Caption { bar, buttons }));
     }
 
-    fn tools(&mut self, ui: &mut Ui, [admin, pin, graphs, columns]: [Rect; 4]) {
+    fn tools(&mut self, ui: &mut Ui, [admin, pin, mini, graphs, columns]: [Rect; 5]) {
         self.admin_button(ui, admin);
 
         let (look, hint) = match self.on_top {
@@ -88,6 +88,22 @@ impl App {
             let level =
                 if self.on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
             ui.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+        }
+
+        let shown = self.shared.overlay.is_on();
+        let (look, hint) = match shown {
+            true => (Look::On, tr("Убрать мини-окно", "Hide the mini window")),
+            false => (
+                Look::Plain,
+                tr(
+                    "Мини-окно с нагрузкой поверх игр и других программ. Его можно перетащить мышью.",
+                    "A mini window with the load on top of games and other programs. Drag it to move.",
+                ),
+            ),
+        };
+        if button(ui, "overlay", mini, hint, look, draw_overlay).clicked() {
+            self.shared.overlay.set(!shown);
+            ui.request_repaint();
         }
 
         // Эти две кнопки относятся только к списку процессов.
@@ -240,6 +256,12 @@ fn draw_columns(p: &Painter, c: Pos2, s: Stroke) {
     frame(p, c, vec2(14.0, 12.0), 3.0, s);
     line(p, c, &[(-2.0, -6.0), (-2.0, 6.0)], s);
     line(p, c, &[(3.0, -6.0), (3.0, 6.0)], s);
+}
+
+fn draw_overlay(p: &Painter, c: Pos2, s: Stroke) {
+    frame(p, c, vec2(15.0, 12.0), 3.0, s);
+    let strip = Rect::from_center_size(c + vec2(0.0, -2.0), vec2(9.0, 3.0));
+    p.rect_filled(strip, 1.0, s.color);
 }
 
 fn draw_graphs(p: &Painter, c: Pos2, s: Stroke) {

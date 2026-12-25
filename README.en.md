@@ -21,6 +21,7 @@ consists of a single file and needs no installation.
 - **Live graphs:** processor (total and by core), memory, disk, network and graphics card, with clock speeds and graphics card temperature.
 - **Startup:** everything that starts with Windows, including Microsoft Store apps and third-party scheduled tasks.
 - **Locked files:** drop in a file or folder that cannot be deleted to see which process is using it.
+- **Mini window:** a strip with processor, memory and graphics card load and its temperature, on top of games and other programs. Turn it on with a button in the top bar and drag it anywhere. It never takes focus from the game.
 - **Tray icon:** shows processor load while the window is minimized.
 
 The light or dark theme follows Windows. The interface is in English and Russian: the first start uses
@@ -48,6 +49,7 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 - A frozen program stays frozen after this one is closed. Open it again to unfreeze.
 - Parts of Windows that the computer could hang without cannot be frozen.
 - Some system processes need administrator rights: use the shield button in the top bar.
+- The mini window may not be visible over a game in exclusive full-screen mode. Borderless window mode in the game settings helps.
 - The signature check is a hint, not an antivirus. Many ordinary programs are not signed. It works offline, so it will not notice a revoked signature.
 - Windows does not give programs the processor temperature: that takes a separate driver, so it is not shown.
 - A dash in the GPU column means that Windows does not show this value without administrator rights.

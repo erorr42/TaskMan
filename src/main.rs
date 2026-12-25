@@ -14,6 +14,7 @@ mod model;
 mod motion;
 mod names;
 mod network;
+mod overlay;
 mod prefs;
 mod raster;
 mod shell;
@@ -53,6 +54,7 @@ use model::{Mode, Rows, SortBy, View};
 use motion::{Motion, fade};
 use names::Names;
 use network::Network;
+use overlay::Overlay;
 use prefs::Prefs;
 use sign::Origins;
 use sys::{Collector, ProcKey, Process, Snapshot, Status};
@@ -257,12 +259,17 @@ fn collect(
         let window = hwnd.load(Ordering::Relaxed);
         if window != 0
             && tray.get().is_none()
-            && let Some(new) = Tray::start(window)
+            && let Some(new) = Tray::start(window, Arc::clone(&shared.overlay))
         {
             let _ = tray.set(new);
         }
         if let (Some(tray), Ok(snapshot)) = (tray.get(), &sample) {
             tray.update(snapshot);
+        }
+        if let Ok(snapshot) = &sample
+            && window != 0
+        {
+            shared.overlay.update(snapshot, window);
         }
         if !out.send(sample) {
             return;
@@ -282,6 +289,7 @@ struct Shared {
     /// Показан столбец «Состояние»: нужно искать зависшие окна.
     want_hung: Arc<AtomicBool>,
     journal: Arc<Mutex<Journal>>,
+    overlay: Arc<Overlay>,
 }
 
 struct Confirm {
@@ -445,6 +453,8 @@ impl App {
         self.memory_percent = prefs.memory_percent;
         self.columns.clone_from(&prefs.columns);
         self.mark_wanted();
+        self.shared.overlay.set_place(prefs.overlay_place);
+        self.shared.overlay.set(prefs.overlay);
         lang::set_english(prefs.english);
         self.dirty = true;
     }
@@ -483,6 +493,8 @@ impl App {
             on_top: self.on_top,
             memory_percent: self.memory_percent,
             columns: self.columns.clone(),
+            overlay: self.shared.overlay.is_on(),
+            overlay_place: self.shared.overlay.place(),
             english: lang::is_english(),
         }
     }

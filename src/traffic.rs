@@ -263,7 +263,9 @@ mod tests {
     #[test]
     fn needs_administrator() {
         if !crate::admin::is_admin() {
-            assert_eq!(Traffic::start().err(), Some(ERROR_ACCESS_DENIED));
+            // Второй ответ бывает, если сейчас открыта сама программа с правами администратора.
+            let error = Traffic::start().err().unwrap();
+            assert!([ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS].contains(&error), "{error}");
         }
     }
 

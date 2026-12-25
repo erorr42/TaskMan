@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DispatchMessageW, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-    GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IsIconic, MF_STRING, MSG,
+    GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICONINFO, IsIconic, MF_CHECKED, MF_STRING, MSG,
     PostMessageW, RegisterClassW, RegisterWindowMessageW, SC_RESTORE, SM_CXSMICON, SMTO_NORMAL,
     SendMessageTimeoutW, SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, WINEVENT_OUTOFCONTEXT, WM_APP, WM_CLOSE, WM_LBUTTONUP,
@@ -32,6 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::lang::{say, tr};
 use crate::graphs::{mem_percent, speed};
+use crate::overlay::{self, Overlay};
 use crate::sys::Snapshot;
 
 /// Пришли новые цифры.
@@ -43,6 +44,7 @@ const REMOVE: u32 = WM_APP + 3;
 
 const OPEN: usize = 1;
 const CLOSE: usize = 2;
+const OVERLAY: usize = 3;
 
 #[derive(Clone, Default, PartialEq, Debug)]
 struct Status {
@@ -58,6 +60,7 @@ pub struct Tray {
 /// Всё в ячейках: во время вызовов Windows обработчик окна может быть вызван повторно.
 struct State {
     main: isize,
+    overlay: Arc<Overlay>,
     status: Arc<Mutex<Status>>,
     taskbar_created: u32,
     visible: Cell<bool>,
@@ -72,11 +75,11 @@ thread_local! {
 
 impl Tray {
     /// `main` — окно, за которым следит значок.
-    pub fn start(main: isize) -> Option<Self> {
+    pub fn start(main: isize, overlay: Arc<Overlay>) -> Option<Self> {
         let status = Arc::new(Mutex::new(Status::default()));
         let (ready, window) = channel();
         let shared = Arc::clone(&status);
-        std::thread::spawn(move || run(main, shared, move |window| {
+        std::thread::spawn(move || run(main, overlay, shared, move |window| {
             let _ = ready.send(window);
         }));
         let window = window.recv().ok()?;
@@ -99,7 +102,7 @@ impl Tray {
     }
 }
 
-fn run(main: isize, status: Arc<Mutex<Status>>, ready: impl FnOnce(isize)) {
+fn run(main: isize, overlay: Arc<Overlay>, status: Arc<Mutex<Status>>, ready: impl FnOnce(isize)) {
     let class = wide("taskman-tray");
     // SAFETY: строки живы на время вызовов, обработчики имеют нужные сигнатуры,
     // состояние заполнено до создания окна и принадлежит этому же потоку.
@@ -107,6 +110,7 @@ fn run(main: isize, status: Arc<Mutex<Status>>, ready: impl FnOnce(isize)) {
         STATE.with(|state| {
             let _ = state.set(State {
                 main,
+                overlay,
                 status,
                 taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                 visible: Cell::new(false),
@@ -266,6 +270,9 @@ impl State {
             let menu = CreatePopupMenu();
             let (open, close) = (wide(tr("Открыть", "Open")), wide(tr("Закрыть программу", "Close the program")));
             AppendMenuW(menu, MF_STRING, OPEN, open.as_ptr());
+            let mini = wide(overlay::TITLE.get());
+            let mark = if self.overlay.is_on() { MF_CHECKED } else { MF_STRING };
+            AppendMenuW(menu, mark, OVERLAY, mini.as_ptr());
             AppendMenuW(menu, MF_STRING, CLOSE, close.as_ptr());
             SetMenuDefaultItem(menu, OPEN as u32, 0);
             let mut at = POINT::default();
@@ -280,6 +287,7 @@ impl State {
         };
         match chosen {
             OPEN => self.open(),
+            OVERLAY => self.overlay.set(!self.overlay.is_on()),
             // SAFETY: обычная просьба закрыться, как от крестика.
             CLOSE => unsafe {
                 PostMessageW(self.main as HWND, WM_CLOSE, 0, 0);
@@ -495,7 +503,7 @@ mod tests {
                 null_mut(), null_mut(), null_mut(), null(),
             )
         };
-        let tray = Tray::start(main as isize).unwrap();
+        let tray = Tray::start(main as isize, Arc::default()).unwrap();
         let on_screen = || {
             std::thread::sleep(Duration::from_millis(300));
             let id = NOTIFYICONIDENTIFIER {

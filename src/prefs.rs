@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::lang;
 use crate::model::{Mode, SortBy};
 
-pub const MIN_SIZE: [f64; 2] = [790.0, 400.0];
+pub const MIN_SIZE: [f64; 2] = [824.0, 400.0];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
@@ -20,6 +20,9 @@ pub struct Prefs {
     pub on_top: bool,
     pub memory_percent: bool,
     pub columns: Vec<SortBy>,
+    /// Мини-окно включено, и где оно стоит.
+    pub overlay: bool,
+    pub overlay_place: Option<[i32; 2]>,
     pub english: bool,
 }
 
@@ -44,6 +47,8 @@ impl Default for Prefs {
                 SortBy::Gpu,
                 SortBy::Threads,
             ],
+            overlay: false,
+            overlay_place: None,
             english: lang::windows_is_english(),
         }
     }
@@ -107,6 +112,15 @@ fn parse(text: &str) -> Prefs {
             "memory_percent" => {
                 prefs.memory_percent = value.parse().unwrap_or(prefs.memory_percent);
             }
+            "overlay" => prefs.overlay = value.parse().unwrap_or(prefs.overlay),
+            "overlay_place" => {
+                let place = value.split_once(',').map(|(x, y)| (x.trim().parse(), y.trim().parse()));
+                // Больше у экранов не бывает, а от огромных чисел сложение бы переполнилось.
+                let fits = |v: &i32| (-100_000..=100_000).contains(v);
+                if let Some((Ok(x), Ok(y))) = place {
+                    prefs.overlay_place = Some([x, y]).filter(|p| p.iter().all(fits));
+                }
+            }
             "language" => match value {
                 "ru" => prefs.english = false,
                 "en" => prefs.english = true,
@@ -129,6 +143,7 @@ fn to_text(prefs: &Prefs) -> String {
     let mode = MODES.iter().find(|(m, _)| *m == prefs.mode).map_or("", |(_, name)| name);
     let shown = SORTS.iter().filter(|(by, _)| prefs.columns.contains(by));
     let columns: Vec<&str> = shown.map(|(_, name)| *name).collect();
+    let place = prefs.overlay_place.map_or(String::new(), |[x, y]| format!("{x},{y}"));
     [
         ("width", format!("{:.0}", prefs.size[0])),
         ("height", format!("{:.0}", prefs.size[1])),
@@ -141,6 +156,8 @@ fn to_text(prefs: &Prefs) -> String {
         ("on_top", prefs.on_top.to_string()),
         ("memory_percent", prefs.memory_percent.to_string()),
         ("columns", columns.join(",")),
+        ("overlay", prefs.overlay.to_string()),
+        ("overlay_place", place),
         ("language", if prefs.english { "en" } else { "ru" }.to_string()),
     ]
     .iter()
@@ -174,6 +191,8 @@ mod tests {
                     on_top: true,
                     memory_percent: true,
                     columns: vec![SortBy::Name, SortBy::Gpu, SortBy::Command],
+                    overlay: true,
+                    overlay_place: Some([-1200, 40]),
                     english: true,
                 };
                 save(&file, &prefs).unwrap();
@@ -186,6 +205,7 @@ mod tests {
     fn broken_file_gives_defaults() {
         let broken = "width=-5\nheight=NaN\nsort=???\ndescending=2\nmode\n\0\u{1}=x";
         assert_eq!(parse(broken), Prefs::default());
+        assert_eq!(parse("overlay_place=2147483647,0\noverlay=да"), Prefs::default());
         assert_eq!(parse("columns=???").columns, [SortBy::Name]);
         assert_eq!(parse("width=99999999\nheight=inf").size, Prefs::default().size);
     }
