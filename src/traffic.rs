@@ -2,6 +2,8 @@
 //!
 //! Windows сообщает об этом через свой журнал событий (ETW) и только администратору. Приходят
 //! номер процесса и размер порции; что именно передаётся и куда, программа не смотрит.
+//!
+//! Через этот же сеанс считаются кадры для мини-окна, см. `frames`.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -14,6 +16,8 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+    ENABLE_TRACE_PARAMETERS, ENABLE_TRACE_PARAMETERS_VERSION_2, EVENT_CONTROL_CODE_DISABLE_PROVIDER,
+    EVENT_FILTER_DESCRIPTOR, EVENT_FILTER_TYPE_EVENT_ID, EVENT_HEADER_FLAG_32_BIT_HEADER,
     EVENT_RECORD, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW,
@@ -21,6 +25,7 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 };
 use windows_sys::core::GUID;
 
+use crate::frames;
 use crate::sys::Process;
 
 /// Имя постоянное: если прошлый раз программу закрыли принудительно, сеанс остался в Windows,
@@ -39,6 +44,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub struct Traffic {
     last: Instant,
+    /// Кадры сейчас считаются.
+    frames: bool,
 }
 
 impl Traffic {
@@ -69,7 +76,7 @@ impl Traffic {
         }
         RUNNING.store(true, Ordering::Relaxed);
         std::thread::spawn(listen);
-        Ok(Self { last: Instant::now() })
+        Ok(Self { last: Instant::now(), frames: false })
     }
 
     /// Записывает каждому процессу его скорости за время с прошлого вызова.
@@ -84,6 +91,50 @@ impl Traffic {
             share(&bytes, seconds, processes);
         }
     }
+}
+
+impl Traffic {
+    /// Кадры считаются, только пока их показывает мини-окно.
+    pub fn watch_frames(&mut self, on: bool) {
+        if std::mem::replace(&mut self.frames, on) == on {
+            return;
+        }
+        for source in &frames::SOURCES {
+            // Игра может не пользоваться этим видом графики, поэтому ошибка здесь не важна.
+            let error = enable(source, on, true);
+            if error != 0 && !source.only_filtered {
+                enable(source, on, false);
+            }
+        }
+    }
+}
+
+fn enable(source: &frames::Source, on: bool, filtered: bool) -> u32 {
+    let session = CONTROLTRACE_HANDLE { Value: CURRENT.load(Ordering::Relaxed) };
+    let code = if on { EVENT_CONTROL_CODE_ENABLE_PROVIDER } else { EVENT_CONTROL_CODE_DISABLE_PROVIDER };
+    let level = TRACE_LEVEL_INFORMATION as u8;
+    let ids = only(source.events);
+    let mut filter = EVENT_FILTER_DESCRIPTOR {
+        Ptr: ids.as_ptr() as u64,
+        Size: size_of_val(&ids[..]) as u32,
+        Type: EVENT_FILTER_TYPE_EVENT_ID,
+    };
+    let parameters = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableFilterDesc: &mut filter,
+        FilterDescCount: 1,
+        ..Default::default()
+    };
+    let parameters = if filtered && on { &raw const parameters } else { null() };
+    // SAFETY: отбор и его список живы до конца вызова, размеры настоящие.
+    unsafe {
+        EnableTraceEx2(session, &source.provider, code, level, source.keywords, 0, 0, parameters)
+    }
+}
+
+/// EVENT_FILTER_EVENT_ID: признак «только эти», их число и сами номера.
+fn only(events: &[u16]) -> Vec<u16> {
+    [1, events.len() as u16].into_iter().chain(events.iter().copied()).collect()
 }
 
 fn share(bytes: &BTreeMap<u32, [u64; 2]>, seconds: f64, processes: &mut [Process]) {
@@ -163,12 +214,20 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     // SAFETY: Windows передаёт настоящее событие, данные в нём указанной длины.
     let (event, data) = unsafe {
         let record = &*record;
-        if !same(&record.EventHeader.ProviderId, &PROVIDER) || record.UserData.is_null() {
+        if record.UserData.is_null() {
             return;
         }
         let data: *const c_void = record.UserData;
         let length = usize::from(record.UserDataLength);
-        (record.EventHeader.EventDescriptor.Id, std::slice::from_raw_parts(data.cast::<u8>(), length))
+        let data = std::slice::from_raw_parts(data.cast::<u8>(), length);
+        let header = &record.EventHeader;
+        let event = header.EventDescriptor.Id;
+        if !same(&header.ProviderId, &PROVIDER) {
+            let short = u32::from(header.Flags) & EVENT_HEADER_FLAG_32_BIT_HEADER != 0;
+            let (pid, time) = (header.ProcessId, header.TimeStamp);
+            return frames::record(&header.ProviderId, event, pid, time, data, short);
+        }
+        (event, data)
     };
     if let Some((pid, sent, size)) = parse(event, data) {
         let mut bytes = BYTES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -249,6 +308,14 @@ mod tests {
             on_event(&mut record);
         }
         assert_eq!(BYTES.lock().unwrap().remove(&PID), Some([1400, 0]));
+    }
+
+    #[test]
+    fn filter_has_the_layout_windows_expects() {
+        let list = only(&[42, 55]);
+        // Байт «включить», запасной байт, число номеров и сами номера.
+        let bytes: Vec<u8> = list.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        assert_eq!(bytes, [1, 0, 2, 0, 42, 0, 55, 0]);
     }
 
     #[test]

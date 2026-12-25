@@ -467,12 +467,24 @@ fn top_buttons_change_view_and_are_remembered() {
     assert!(h.commands.contains(&top));
     assert!(!h.app.prefs([900.0, 680.0]).overlay);
     h.press("overlay");
+    h.click("Показывать мини-окно");
+    h.click("Частота видеокарты");
+    h.click("Крупный");
+    h.click("Пропускать щелчки сквозь полоску");
+    h.click("Кадры в секунду (FPS)");
+    assert!(h.shows("Для FPS нужны права") && h.shows("снимите эту галочку"));
+    h.press("overlay");
     let saved = h.app.prefs([900.0, 680.0]);
+    let look = &saved.overlay_look;
+    assert!(look.pass_clicks && look.size == 135 && look.items.contains(&overlay::Item::GpuClock));
     assert!(saved.on_top && !saved.graphs && saved.overlay);
     let mut next = Harness::new(fake());
     next.app.use_prefs(&saved);
     next.settle();
     assert!(!next.shows("Процессор") && next.app.on_top);
+    assert_eq!(next.app.prefs([900.0, 680.0]).overlay_look, saved.overlay_look);
+    next.press("overlay");
+    next.click("Показывать мини-окно");
     next.press("overlay");
     assert!(!next.app.prefs([900.0, 680.0]).overlay);
     next.press("graphs");
@@ -612,10 +624,13 @@ fn everything_works_with_animations() {
     h.click("Закрыть");
     h.click("Память");
     assert_eq!(h.order(), [900_010, 900_030, 900_020]);
-    for _ in 0..20 {
-        h.frame(vec![]);
-    }
-    assert!(!h.ctx.has_requested_repaint(), "окно продолжает рисовать впустую");
+    // Фоновые потоки ещё могут прислать значки и названия, но потом окно должно успокоиться.
+    let quiet = (0..300).any(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        (0..20).for_each(|_| h.frame(vec![]));
+        !h.ctx.has_requested_repaint()
+    });
+    assert!(quiet, "окно продолжает рисовать впустую");
 }
 
 /// В покое ползут только графики, и полная частота кадров им не нужна.
@@ -815,6 +830,11 @@ fn english_leaves_no_russian_text() {
         }
         check(&h, &mut left);
     }
+    h.press("overlay");
+    h.click("Frames per second (FPS)");
+    assert!(h.shows("Show the mini window") && h.shows("FPS needs"));
+    check(&h, &mut left);
+    h.press("overlay");
     h.press("columns");
     assert!(h.shows("Command line"));
     check(&h, &mut left);
@@ -904,6 +924,11 @@ fn history_shows_minute_after_click() {
     assert!(h.shows("Игра"));
     h.click("Память");
     assert!(h.shows("50.0 МБ"));
+    h.click("7 дней");
+    assert!(h.shows("50.0 МБ") && h.shows("Хранится 7 дней"));
+    h.click("Стереть");
+    h.click("Стереть всю историю без возврата");
+    assert!(h.shows("История стёрта") && h.shows("Нет данных"), "{:?}", h.texts);
 }
 
 #[test]

@@ -8,6 +8,7 @@ use egui::{
 use crate::lang::tr;
 use crate::model::SortBy;
 use crate::tabs::Tab;
+use crate::overlay;
 use crate::{ACCENT, App, KILL_COLOR};
 
 const HEIGHT: f32 = 40.0;
@@ -91,20 +92,18 @@ impl App {
         }
 
         let shown = self.shared.overlay.is_on();
-        let (look, hint) = match shown {
-            true => (Look::On, tr("Убрать мини-окно", "Hide the mini window")),
-            false => (
-                Look::Plain,
-                tr(
-                    "Мини-окно с нагрузкой поверх игр и других программ. Его можно перетащить мышью.",
-                    "A mini window with the load on top of games and other programs. Drag it to move.",
-                ),
-            ),
+        let look = match shown {
+            true => Look::On,
+            false => Look::Plain,
         };
-        if button(ui, "overlay", mini, hint, look, draw_overlay).clicked() {
-            self.shared.overlay.set(!shown);
-            ui.request_repaint();
-        }
+        let hint = tr(
+            "Мини-окно с нагрузкой поверх игр и других программ",
+            "A mini window with the load on top of games and other programs",
+        );
+        let response = button(ui, "overlay", mini, hint, look, draw_overlay);
+        egui::Popup::menu(&response)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.overlay_menu(ui));
 
         // Эти две кнопки относятся только к списку процессов.
         let here = self.tab == Tab::Processes;
@@ -122,6 +121,55 @@ impl App {
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.column_menu(ui));
+    }
+
+    fn overlay_menu(&mut self, ui: &mut Ui) {
+        // Иначе длинные пояснения растянули бы меню на весь экран.
+        ui.set_width(320.0);
+        let overlay = &self.shared.overlay;
+        let mut on = overlay.is_on();
+        if ui.checkbox(&mut on, tr("Показывать мини-окно", "Show the mini window")).changed() {
+            overlay.set(on);
+        }
+        ui.separator();
+        let mut look = overlay.look();
+        let before = look.clone();
+        for (item, title, _) in overlay::ITEMS {
+            let mut shown = look.items.contains(&item);
+            if ui.checkbox(&mut shown, title.get()).changed() {
+                match shown {
+                    true => look.items.push(item),
+                    false => look.items.retain(|i| *i != item),
+                }
+            }
+        }
+        if look.items.contains(&overlay::Item::Fps) && !self.is_admin {
+            let note = tr(
+                "Для FPS нужны права администратора: нажмите на щит вверху",
+                "FPS needs administrator rights: press the shield above",
+            );
+            let note = egui::RichText::new(note).color(ui.visuals().warn_fg_color);
+            // Меню растягивает строки по ширине, а здесь слова разъехались бы.
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(note));
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            for (size, title) in overlay::SIZES {
+                ui.selectable_value(&mut look.size, size, title.get());
+            }
+        });
+        let slider = egui::Slider::new(&mut look.transparency, 0..=overlay::MAX_TRANSPARENCY).suffix("%");
+        ui.add(slider.text(tr("прозрачность фона", "background transparency")));
+        ui.separator();
+        ui.checkbox(&mut look.pass_clicks, tr("Пропускать щелчки сквозь полоску", "Let clicks pass through"));
+        let note = match look.pass_clicks {
+            true => tr("Чтобы передвинуть полоску, снимите эту галочку.", "To move the strip, clear this checkbox."),
+            false => tr("Полоску можно перетащить мышью.", "Drag the strip to move it."),
+        };
+        ui.label(egui::RichText::new(note).weak());
+        if look != before {
+            overlay.set_look(look);
+        }
     }
 
     /// Какие столбцы показывать и в чём измерять память.

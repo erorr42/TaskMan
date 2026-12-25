@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::lang;
 use crate::model::{Mode, SortBy};
+use crate::overlay::{ITEMS, Item, Look, MAX_TRANSPARENCY, SIZES};
 
 pub const MIN_SIZE: [f64; 2] = [824.0, 400.0];
 
@@ -23,6 +24,7 @@ pub struct Prefs {
     /// Мини-окно включено, и где оно стоит.
     pub overlay: bool,
     pub overlay_place: Option<[i32; 2]>,
+    pub overlay_look: Look,
     pub english: bool,
 }
 
@@ -49,6 +51,7 @@ impl Default for Prefs {
             ],
             overlay: false,
             overlay_place: None,
+            overlay_look: Look::default(),
             english: lang::windows_is_english(),
         }
     }
@@ -121,6 +124,23 @@ fn parse(text: &str) -> Prefs {
                     prefs.overlay_place = Some([x, y]).filter(|p| p.iter().all(fits));
                 }
             }
+            "overlay_items" => {
+                let shown: Vec<&str> = value.split(',').map(str::trim).collect();
+                let known = |i: &(Item, _, &str)| shown.contains(&i.2).then_some(i.0);
+                prefs.overlay_look.items = ITEMS.iter().filter_map(known).collect();
+            }
+            "overlay_size" => {
+                let size = SIZES.iter().map(|s| s.0).find(|s| value.parse() == Ok(*s));
+                prefs.overlay_look.size = size.unwrap_or(prefs.overlay_look.size);
+            }
+            "overlay_transparency" => {
+                let part = value.parse().ok().filter(|v| *v <= MAX_TRANSPARENCY);
+                prefs.overlay_look.transparency = part.unwrap_or(prefs.overlay_look.transparency);
+            }
+            "overlay_pass_clicks" => {
+                let pass = value.parse().unwrap_or(prefs.overlay_look.pass_clicks);
+                prefs.overlay_look.pass_clicks = pass;
+            }
             "language" => match value {
                 "ru" => prefs.english = false,
                 "en" => prefs.english = true,
@@ -143,6 +163,9 @@ fn to_text(prefs: &Prefs) -> String {
     let mode = MODES.iter().find(|(m, _)| *m == prefs.mode).map_or("", |(_, name)| name);
     let shown = SORTS.iter().filter(|(by, _)| prefs.columns.contains(by));
     let columns: Vec<&str> = shown.map(|(_, name)| *name).collect();
+    let look = &prefs.overlay_look;
+    let items = ITEMS.iter().filter(|i| look.items.contains(&i.0));
+    let items: Vec<&str> = items.map(|i| i.2).collect();
     let place = prefs.overlay_place.map_or(String::new(), |[x, y]| format!("{x},{y}"));
     [
         ("width", format!("{:.0}", prefs.size[0])),
@@ -158,6 +181,10 @@ fn to_text(prefs: &Prefs) -> String {
         ("columns", columns.join(",")),
         ("overlay", prefs.overlay.to_string()),
         ("overlay_place", place),
+        ("overlay_items", items.join(",")),
+        ("overlay_size", look.size.to_string()),
+        ("overlay_transparency", look.transparency.to_string()),
+        ("overlay_pass_clicks", look.pass_clicks.to_string()),
         ("language", if prefs.english { "en" } else { "ru" }.to_string()),
     ]
     .iter()
@@ -193,6 +220,12 @@ mod tests {
                     columns: vec![SortBy::Name, SortBy::Gpu, SortBy::Command],
                     overlay: true,
                     overlay_place: Some([-1200, 40]),
+                    overlay_look: Look {
+                        items: vec![Item::Fps, Item::GpuClock, Item::Net],
+                        size: 135,
+                        transparency: 60,
+                        pass_clicks: true,
+                    },
                     english: true,
                 };
                 save(&file, &prefs).unwrap();
@@ -205,7 +238,7 @@ mod tests {
     fn broken_file_gives_defaults() {
         let broken = "width=-5\nheight=NaN\nsort=???\ndescending=2\nmode\n\0\u{1}=x";
         assert_eq!(parse(broken), Prefs::default());
-        assert_eq!(parse("overlay_place=2147483647,0\noverlay=да"), Prefs::default());
+        assert_eq!(parse("overlay_place=2147483647,0\noverlay=да\noverlay_size=7\noverlay_transparency=100"), Prefs::default());
         assert_eq!(parse("columns=???").columns, [SortBy::Name]);
         assert_eq!(parse("width=99999999\nheight=inf").size, Prefs::default().size);
     }

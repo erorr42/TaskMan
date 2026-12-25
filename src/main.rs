@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin;
+mod archive;
 mod autostart;
 mod details;
 mod feed;
+mod frames;
 mod graphs;
 mod icons;
 mod journal;
@@ -145,6 +147,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     app.is_admin = is_admin;
     use_windows_font(&ctx);
     use_style(&ctx, app.animate);
+    let journal = Arc::clone(&app.shared.journal);
     let (size, maximized) = window::run(
         window::Settings {
             title: window_title(is_admin),
@@ -162,6 +165,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         tray.remove();
     }
     traffic::stop();
+    journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
     if let Some(file) = &file {
         // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
         let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
@@ -226,6 +230,10 @@ fn collect(
     }
     ctx.request_repaint();
     // Уже после первого списка: открытие окна счётчики не задерживают.
+    if let Some(folder) = prefs::path().as_deref().and_then(std::path::Path::parent) {
+        let old = Journal::open(folder.join("history"), journal::minute_now());
+        *shared.journal.lock().unwrap_or_else(PoisonError::into_inner) = old;
+    }
     let mut meter = Meter::new();
     let mut traffic = Traffic::start().ok();
     let mut wait = Duration::from_millis(250);
@@ -237,11 +245,14 @@ fn collect(
         }
         let start = Instant::now();
         let load = meter.read();
+        let mut fps = None;
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
             meter.gpu_by_process(&mut snapshot.processes);
             if let Some(traffic) = &mut traffic {
                 traffic.split(&mut snapshot.processes);
+                traffic.watch_frames(shared.overlay.wants_fps());
+                fps = frames::take(frames::foreground());
             }
             if shared.want_hung.load(Ordering::Relaxed) {
                 let hung = sys::hung_processes();
@@ -269,7 +280,7 @@ fn collect(
         if let Ok(snapshot) = &sample
             && window != 0
         {
-            shared.overlay.update(snapshot, window);
+            shared.overlay.update(snapshot, fps, window);
         }
         if !out.send(sample) {
             return;
@@ -454,6 +465,7 @@ impl App {
         self.columns.clone_from(&prefs.columns);
         self.mark_wanted();
         self.shared.overlay.set_place(prefs.overlay_place);
+        self.shared.overlay.set_look(prefs.overlay_look.clone());
         self.shared.overlay.set(prefs.overlay);
         lang::set_english(prefs.english);
         self.dirty = true;
@@ -495,6 +507,7 @@ impl App {
             columns: self.columns.clone(),
             overlay: self.shared.overlay.is_on(),
             overlay_place: self.shared.overlay.place(),
+            overlay_look: self.shared.overlay.look(),
             english: lang::is_english(),
         }
     }

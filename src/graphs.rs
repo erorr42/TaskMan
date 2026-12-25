@@ -367,7 +367,7 @@ fn of(used: u64, total: u64) -> String {
 }
 
 /// Частота процессора или видеокарты.
-fn clock(hz: f64) -> String {
+pub fn clock(hz: f64) -> String {
     match hz {
         1e9.. => say!("{:.1} ГГц", "{:.1} GHz", hz / 1e9),
         _ => say!("{:.0} МГц", "{:.0} MHz", hz / 1e6),

@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -49,16 +49,26 @@ pub struct Check {
 }
 
 impl Check {
-    /// `delay` даёт только что завершённому процессу время отпустить файлы.
+    /// `delay` даёт только что завершённому процессу время отпустить файлы. Если компьютер занят,
+    /// этого мало, поэтому с такой паузой проверка повторяется ещё дважды, пока кто-то мешает.
     pub fn start(ctx: &egui::Context, dropped: &Path, delay: Duration) -> Self {
         // Удаляют программу, а не ярлык: смотрим на то, куда он ведёт.
         let path = shortcut::target(dropped).unwrap_or_else(|| dropped.to_owned());
         let (done, result) = channel();
         let (ctx, target) = (ctx.clone(), path.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(delay);
-            send(&done, find(&target));
-            ctx.request_repaint();
+            let pauses = [delay, Duration::from_secs(1), Duration::from_secs(2)];
+            for pause in pauses.into_iter().take(if delay.is_zero() { 1 } else { pauses.len() }) {
+                std::thread::sleep(pause);
+                let report = find(&target);
+                let busy = report.as_ref().is_ok_and(|r| !r.holders.is_empty());
+                // Ошибка значит, что пользователь уже проверяет другой файл.
+                let wanted = done.send(report).is_ok();
+                ctx.request_repaint();
+                if !busy || !wanted {
+                    break;
+                }
+            }
         });
         Self { path, report: None, result }
     }
@@ -68,11 +78,6 @@ impl Check {
             self.report = Some(report);
         }
     }
-}
-
-fn send(done: &Sender<Result<Report, String>>, report: Result<Report, String>) {
-    // Ошибка значит, что пользователь уже проверяет другой файл.
-    let _ = done.send(report);
 }
 
 fn find(path: &Path) -> Result<Report, String> {
@@ -213,6 +218,27 @@ pub mod tests {
         }
         stop(child);
         assert!(find(&folder.0).unwrap().holders.is_empty());
+    }
+
+    #[test]
+    fn checks_again_if_file_is_released_late() {
+        let folder = Folder::new("late");
+        let (child, _) = run_from(&folder);
+        let mut check = Check::start(&egui::Context::default(), &folder.0, Duration::from_millis(1));
+        let mut child = Some(child);
+        let start = std::time::Instant::now();
+        loop {
+            check.receive();
+            match &check.report {
+                Some(Ok(r)) if r.holders.is_empty() => break,
+                // Первая проверка ещё застала процесс.
+                Some(_) => child.take().into_iter().for_each(stop),
+                None => {}
+            }
+            assert!(start.elapsed().as_secs() < 10, "повторной проверки не было");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(child.is_none());
     }
 
     #[test]

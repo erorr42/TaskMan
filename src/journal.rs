@@ -1,14 +1,17 @@
-//! История нагрузки за сутки: что и когда загружало компьютер, даже если окно было свёрнуто.
+//! История нагрузки за неделю: что и когда загружало компьютер, даже если окно было свёрнуто.
 //!
-//! Хранится только в памяти и по одной записи в минуту, на диск ничего не пишется.
+//! По одной записи в минуту. Раз в несколько минут новые записи дописываются на диск, см. `archive`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{Align, Align2, Color32, CursorIcon, FontId, Label, Layout, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 use egui_extras::{Column, TableBuilder};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
 
+use crate::archive::{self, Archive, Paths};
 use crate::details::local_time;
 use crate::graphs::{self, area, mark, mem_percent, speed};
 use crate::icons::IconId;
@@ -17,7 +20,9 @@ use crate::sys::{ProcKey, Process, Snapshot};
 use crate::{Action, App, OPEN_LOCATION, icon, number};
 
 /// Сколько минут помнить.
-const KEEP: usize = 24 * 60;
+const KEEP: usize = 7 * 24 * 60;
+/// Через сколько минут дописывать новое на диск: чаще незачем, а потерять столько не жалко.
+const SAVE_EVERY: usize = 5;
 /// Сколько самых заметных программ запоминать за минуту по каждому показателю.
 const TOP: usize = 10;
 const HEIGHT: f32 = 170.0;
@@ -40,22 +45,55 @@ const METRICS: [(Metric, Text, Color32); 5] = [
     (Metric::Gpu, Text("Видеокарта", "Graphics"), graphs::GPU),
 ];
 
-const PERIODS: [(i64, Text); 3] = [
+const PERIODS: [(i64, Text); 4] = [
     (60, Text("1 час", "1 hour")),
     (6 * 60, Text("6 часов", "6 hours")),
-    (KEEP as i64, Text("24 часа", "24 hours")),
+    (24 * 60, Text("24 часа", "24 hours")),
+    (KEEP as i64, Text("7 дней", "7 days")),
 ];
 
-/// Средние значения за минуту в порядке `Metric`.
-type Values = [f32; METRICS.len()];
+/// Сколько минут в одной точке графика: больше точек, чем пикселей, рисовать незачем.
+fn step(period: i64) -> i64 {
+    if period > 24 * 60 { 10 } else { 1 }
+}
 
-struct Minute {
+pub const VALUES: usize = METRICS.len();
+
+/// Средние значения за минуту в порядке `Metric`.
+type Values = [f32; VALUES];
+
+pub struct Minute {
     /// Минут с начала 1970 года.
-    time: i64,
+    pub time: i64,
+    /// Сколько было замеров, обычно 60.
+    pub samples: u32,
     /// `None`, если Windows не отдала данные.
-    samples: u32,
-    total: [Option<f32>; METRICS.len()],
-    programs: Vec<(Arc<str>, Values)>,
+    pub total: [Option<f32>; VALUES],
+    /// Программы под номерами из `Names`: записей тысячи, а названий мало.
+    pub programs: Box<[(u16, Values)]>,
+}
+
+#[derive(Default)]
+pub struct Names {
+    list: Vec<Arc<str>>,
+    ids: HashMap<Arc<str>, u16>,
+}
+
+impl Names {
+    /// Номер названия; новому даёт следующий. `None`, если номера кончились.
+    pub fn id(&mut self, name: &Arc<str>) -> Option<u16> {
+        if let Some(&id) = self.ids.get(name) {
+            return Some(id);
+        }
+        let id = u16::try_from(self.list.len()).ok()?;
+        self.list.push(Arc::clone(name));
+        self.ids.insert(Arc::clone(name), id);
+        Some(id)
+    }
+
+    pub fn get(&self, id: u16) -> &Arc<str> {
+        &self.list[usize::from(id)]
+    }
 }
 
 /// Минута, которая ещё идёт.
@@ -64,14 +102,14 @@ struct Current {
     time: i64,
     samples: u32,
     total: [(f64, u32); METRICS.len()],
-    programs: HashMap<Arc<str>, [f64; METRICS.len()]>,
+    programs: HashMap<u16, [f64; VALUES]>,
 }
 
 impl Current {
     fn finish(&self) -> Minute {
         let count = f64::from(self.samples.max(1));
-        let mut list: Vec<(&Arc<str>, Values)> =
-            self.programs.iter().map(|(name, sum)| (name, sum.map(|v| (v / count) as f32))).collect();
+        let mut list: Vec<(u16, Values)> =
+            self.programs.iter().map(|(id, sum)| (*id, sum.map(|v| (v / count) as f32))).collect();
         let mut keep = HashSet::new();
         for i in 0..METRICS.len() {
             list.sort_unstable_by(|a, b| b.1[i].total_cmp(&a.1[i]));
@@ -82,9 +120,8 @@ impl Current {
             samples: self.samples,
             total: self.total.map(|(sum, n)| (n > 0).then(|| (sum / f64::from(n)) as f32)),
             programs: list
-                .iter()
-                .filter(|(name, _)| keep.contains(name))
-                .map(|(name, values)| (Arc::clone(name), *values))
+                .into_iter()
+                .filter(|(id, _)| keep.contains(id))
                 .collect(),
         }
     }
@@ -93,9 +130,13 @@ impl Current {
 #[derive(Default)]
 pub struct Journal {
     minutes: VecDeque<Minute>,
+    /// Сколько последних минут ещё не на диске.
+    unsaved: usize,
+    archive: Option<Archive>,
+    names: Names,
     current: Current,
     /// Где лежит файл программы. Остаётся и после её закрытия.
-    paths: HashMap<Arc<str>, Arc<str>>,
+    paths: Paths,
     /// Чей путь уже спрашивали: каждую секунду делать это незачем.
     asked: HashSet<ProcKey>,
 }
@@ -121,6 +162,45 @@ struct Report {
 }
 
 impl Journal {
+    /// Читает прежнюю историю и дальше дописывает новую в эту же папку.
+    pub fn open(folder: PathBuf, now: i64) -> Self {
+        let mut journal = Self::default();
+        let mut archive = Archive::new(folder);
+        let after = now - KEEP as i64;
+        // Записи «из будущего» остались бы от неверных часов.
+        let old = archive.load(after, now + 1, &mut journal.names, &mut journal.paths);
+        journal.minutes = old.into();
+        // Если не удалось, попробуем при следующем запуске.
+        let _ = archive.forget_before(archive::first_day(after));
+        journal.archive = Some(archive);
+        journal
+    }
+
+    /// Дописывает на диск всё новое. При выходе ещё и минуту, которая не закончилась.
+    pub fn save(&mut self, leaving: bool) {
+        let Some(archive) = &mut self.archive else { return };
+        let last = (leaving && self.current.samples > 0).then(|| self.current.finish());
+        let first = self.minutes.len() - self.unsaved.min(self.minutes.len());
+        let new = self.minutes.range(first..).chain(&last);
+        // При ошибке записи остаются неотмеченными и попадут на диск в следующий раз.
+        if archive.save(new, &self.names, &self.paths).is_ok() {
+            self.unsaved = 0;
+        }
+    }
+
+    /// Стирает всё: и в памяти, и на диске.
+    pub fn erase(&mut self) -> Result<(), String> {
+        self.minutes.clear();
+        self.unsaved = 0;
+        self.current = Current::default();
+        self.paths.clear();
+        self.asked.clear();
+        match &mut self.archive {
+            Some(archive) => archive.erase().map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
     /// Узнаёт пути у новых процессов. Если у программ одинаковое имя файла,
     /// остаётся путь той, что запущена последней.
     pub fn learn_paths(&mut self, list: &[Process], path: impl Fn(ProcKey) -> Option<String>) {
@@ -141,6 +221,10 @@ impl Journal {
         if self.current.time != minute {
             if self.current.samples > 0 {
                 self.minutes.push_back(self.current.finish());
+                self.unsaved += 1;
+            }
+            if self.unsaved >= SAVE_EVERY {
+                self.save(false);
             }
             self.current = Current { time: minute, ..Default::default() };
             // Если часы перевели назад, прежние записи оказались бы в будущем.
@@ -163,10 +247,8 @@ impl Journal {
             }
         }
         for p in &snapshot.processes {
-            if !current.programs.contains_key(&p.name) {
-                current.programs.insert(Arc::clone(&p.name), [0.0; METRICS.len()]);
-            }
-            let Some(sum) = current.programs.get_mut(&p.name) else { continue };
+            let Some(id) = self.names.id(&p.name) else { continue };
+            let sum = current.programs.entry(id).or_default();
             let gpu = f64::from(p.gpu.unwrap_or(0.0));
             let net = p.net.map_or(0.0, |[down, up]| down + up);
             let values = [f64::from(p.cpu), p.memory as f64, p.io, net, gpu];
@@ -187,21 +269,30 @@ impl Journal {
         let all = self.minutes.iter().chain([&last]);
         let shown: Vec<&Minute> = all.filter(|m| m.time > now - period).collect();
         let index = metric as usize;
-        let points = shown.iter().filter_map(|m| Some((m.time, m.total[index]?))).collect();
+        let step = step(period);
+        let bucket = |time: i64| time - time.rem_euclid(step);
+        let mut points: Vec<(i64, f32)> = Vec::new();
+        for part in shown.chunk_by(|a, b| bucket(a.time) == bucket(b.time)) {
+            let known: Vec<f32> = part.iter().filter_map(|m| m.total[index]).collect();
+            if !known.is_empty() {
+                points.push((bucket(part[0].time), known.iter().sum::<f32>() / known.len() as f32));
+            }
+        }
 
         let mut count = 0;
-        let mut programs: HashMap<&Arc<str>, Program> = HashMap::new();
-        for minute in shown.iter().filter(|m| chosen.is_none_or(|c| c == m.time)) {
+        // Записей за неделю сотни тысяч, поэтому место ищется прямо по номеру.
+        let mut programs: Vec<Option<Program>> = vec![None; self.names.list.len()];
+        for minute in shown.iter().filter(|m| chosen.is_none_or(|c| c == bucket(m.time))) {
             count += 1;
-            for (name, values) in &minute.programs {
+            for (id, values) in &minute.programs {
                 let value = values[index];
-                let program = programs.entry(name).or_insert_with(|| Program {
-                    name: Arc::clone(name),
+                let program = programs[usize::from(*id)].get_or_insert_with(|| Program {
+                    name: Arc::clone(self.names.get(*id)),
                     average: 0.0,
                     peak: -1.0,
                     total: 0.0,
                     when: 0,
-                    path: self.paths.get(name).cloned(),
+                    path: self.paths.get(self.names.get(*id)).cloned(),
                 });
                 program.average += value;
                 // Замеры идут раз в секунду.
@@ -214,7 +305,8 @@ impl Journal {
         // Меньше этого в таблице были бы одни нули.
         let least = if matches!(metric, Metric::Cpu | Metric::Gpu) { 0.05 } else { 1.0 };
         let mut programs: Vec<Program> = programs
-            .into_values()
+            .into_iter()
+            .flatten()
             .filter(|p| p.peak >= least)
             .map(|p| Program { average: p.average / count as f32, ..p })
             .collect();
@@ -231,8 +323,22 @@ pub fn minute_now() -> i64 {
 
 /// Часы и минуты по местному времени.
 fn clock(minute: i64) -> String {
-    let time = local_time((minute * 60 + 11_644_473_600) * 10_000_000);
-    time.map_or_else(String::new, |t| format!("{:02}:{:02}", t.wHour, t.wMinute))
+    local(minute).map_or_else(String::new, |t| format!("{:02}:{:02}", t.wHour, t.wMinute))
+}
+
+fn local(minute: i64) -> Option<SYSTEMTIME> {
+    local_time((minute * 60 + 11_644_473_600) * 10_000_000)
+}
+
+fn date_and_clock(minute: i64) -> String {
+    let date = local(minute).map_or_else(String::new, |t| format!("{:02}.{:02} ", t.wDay, t.wMonth));
+    date + &clock(minute)
+}
+
+/// Если это не сегодня, то вместе с датой.
+fn moment(minute: i64, now: i64) -> String {
+    let day = |minute| local(minute).map(|t| (t.wDay, t.wMonth));
+    if day(minute) == day(now) { clock(minute) } else { date_and_clock(minute) }
 }
 
 /// Что выбрано на вкладке.
@@ -284,8 +390,11 @@ impl App {
         ui.horizontal(|ui| {
             let from = report.points.first().map_or(report.now, |p| p.0);
             let title = match self.history.chosen {
-                Some(minute) => say!("Нагрузка в {}", "Load at {}", clock(minute)),
-                None => say!("Нагрузка с {} до {}", "Load from {} to {}", clock(from), clock(report.now)),
+                Some(minute) => say!("Нагрузка в {}", "Load at {}", moment(minute, report.now)),
+                None => {
+                    let (from, to) = (moment(from, report.now), moment(report.now, from));
+                    say!("Нагрузка с {from} до {to}", "Load from {from} to {to}")
+                }
             };
             ui.label(RichText::new(title).strong());
             if self.history.chosen.is_some() {
@@ -293,9 +402,23 @@ impl App {
                     self.history.chosen = None;
                 }
             } else {
-                let hint = tr("щёлкните по графику, чтобы выбрать минуту", "click the graph to pick a minute");
+                let hint = tr("щёлкните по графику, чтобы выбрать время", "click the graph to pick a time");
                 ui.label(RichText::new(hint).weak());
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button(tr("Стереть", "Erase"), |ui| {
+                    if ui.button(tr("Стереть всю историю без возврата", "Erase all history for good")).clicked() {
+                        let erased = journal.lock().unwrap_or_else(PoisonError::into_inner).erase();
+                        self.message = Some(match erased {
+                            Ok(()) => (true, tr("История стёрта", "History erased").into()),
+                            Err(e) => (false, say!("Не удалось стереть историю: {e}", "Could not erase history: {e}")),
+                        });
+                        self.history.chosen = None;
+                        ui.close();
+                        ui.request_repaint();
+                    }
+                });
+            });
         });
         let note = match metric {
             Metric::Disk => tr(
@@ -307,8 +430,8 @@ impl App {
                 "Use by each program is visible only to an administrator (the shield above).",
             ),
             _ => tr(
-                "Записывается, пока программа открыта, в том числе свёрнутой. При закрытии стирается.",
-                "Recorded while this program is open, even minimized. Erased when it is closed.",
+                "Записывается, пока программа открыта, в том числе свёрнутой. Хранится 7 дней на этом компьютере.",
+                "Recorded while this program is open, even minimized. Kept for 7 days on this computer.",
             ),
         };
         ui.add(Label::new(RichText::new(note).weak()).truncate());
@@ -409,7 +532,7 @@ impl App {
                     });
                     if !one_minute {
                         line.col(|ui| number(ui, format(program.peak), true));
-                        line.col(|ui| number(ui, clock(program.when), true));
+                        line.col(|ui| number(ui, moment(program.when, report.now), true));
                     }
                     let response = line.response();
                     if response.clicked() || response.secondary_clicked() {
@@ -490,14 +613,16 @@ fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Optio
         _ => (100.0, |v| format!("{v:.0}%")),
     };
     let start = report.now - (period - 1);
-    let step = rect.width() / (period - 1) as f32;
-    let x = |minute: i64| rect.left() + (minute - start) as f32 * step;
+    let gap = step(period);
+    let scale = rect.width() / (period - 1) as f32;
+    // Первая точка из нескольких минут могла начаться чуть раньше края.
+    let x = |minute: i64| rect.left() + (minute - start).max(0) as f32 * scale;
     let at = |&(minute, value): &(i64, f32)| {
         let y = egui::lerp(rect.bottom()..=rect.top() + 2.0, (value / top).clamp(0.0, 1.0));
         Pos2::new(x(minute), y)
     };
     // Пока компьютер спал, записей не было: в этом месте линия прерывается.
-    for part in report.points.chunk_by(|a, b| b.0 - a.0 <= 1) {
+    for part in report.points.chunk_by(|a, b| b.0 - a.0 <= gap) {
         if let [only] = part {
             painter.circle_filled(at(only), 2.0, color);
         }
@@ -517,7 +642,7 @@ fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Optio
             _ => Align2::CENTER_TOP,
         };
         let place = Pos2::new(x(minute), rect.bottom() + 2.0);
-        ui.painter().text(place, align, clock(minute), small.clone(), weak);
+        ui.painter().text(place, align, if gap > 1 { date_and_clock(minute) } else { clock(minute) }, small.clone(), weak);
     }
     if let Some(minute) = chosen {
         painter.vline(x(minute), rect.y_range(), Stroke::new(2.0, visuals.strong_text_color()));
@@ -528,10 +653,10 @@ fn plot(ui: &mut Ui, report: &Report, metric: Metric, period: i64, chosen: Optio
         (at(a).x - pointer.x).abs().total_cmp(&(at(b).x - pointer.x).abs())
     })?;
     // Там, где записей нет, подсказка вводила бы в заблуждение.
-    if (at(nearest).x - pointer.x).abs() > step.max(8.0) {
+    if (at(nearest).x - pointer.x).abs() > (scale * gap as f32).max(8.0) {
         return None;
     }
-    let text = format!("{}: {}", clock(nearest.0), describe(nearest.1));
+    let text = format!("{}: {}", moment(nearest.0, report.now), describe(nearest.1));
     mark(ui, &painter, rect, at(nearest), text, color);
     response.clicked().then_some(nearest.0)
 }
@@ -594,6 +719,33 @@ mod tests {
     }
 
     #[test]
+    fn continues_after_restart() {
+        let folder = crate::locks::tests::Folder::new("journal");
+        let mut journal = Journal::open(folder.0.clone(), 5000);
+        for minute in 5000..5007 {
+            journal.add(&snapshot(&[("game", 40.0)]), minute);
+        }
+        // Пять минут уже на диске, остальное дописывается при выходе.
+        assert_eq!(Journal::open(folder.0.clone(), 5007).minutes.len(), 5);
+        journal.save(true);
+        drop(journal);
+        let mut next = Journal::open(folder.0.clone(), 5010);
+        next.add(&snapshot(&[("mail", 10.0)]), 5010);
+        let report = next.report(Metric::Cpu, 60, None);
+        assert_eq!((report.points.len(), report.points[0], report.points[7]), (8, (5000, 40.0), (5010, 10.0)));
+        assert_eq!(report.programs.iter().map(|p| &*p.name).collect::<Vec<_>>(), ["game", "mail"]);
+        next.erase().unwrap();
+        drop(next);
+        assert!(Journal::open(folder.0.clone(), 5011).minutes.is_empty());
+        // Через неделю старое не читается.
+        let mut journal = Journal::open(folder.0.clone(), 5000);
+        journal.add(&snapshot(&[("game", 40.0)]), 5000);
+        journal.save(true);
+        drop(journal);
+        assert!(Journal::open(folder.0.clone(), 5000 + KEEP as i64).minutes.is_empty());
+    }
+
+    #[test]
     fn remembers_path_after_program_closes() {
         let process = |pid, created, name: &str| Process {
             key: ProcKey { pid, created },
@@ -615,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_day_and_only_noticeable_programs() {
+    fn keeps_a_week_and_only_noticeable_programs() {
         let mut journal = Journal::default();
         let names: Vec<String> = (0..100).map(|i| format!("p{i}")).collect();
         let list: Vec<(&str, f32)> =
@@ -626,7 +778,18 @@ mod tests {
         }
         assert_eq!(journal.minutes.len(), KEEP - 1);
         assert!(journal.minutes.iter().all(|m| m.programs.len() == TOP));
-        assert_eq!(journal.report(Metric::Cpu, KEEP as i64, None).points.len(), KEEP);
+        assert_eq!(journal.report(Metric::Cpu, 1440, None).points.len(), 1440);
+        // За неделю в одной точке по десять минут.
+        let start = std::time::Instant::now();
+        let week = journal.report(Metric::Cpu, KEEP as i64, None);
+        println!("отчёт за неделю: {:?}", start.elapsed());
+        assert!((KEEP / 10..=KEEP / 10 + 1).contains(&week.points.len()), "{}", week.points.len());
+        let point = week.points[week.points.len() / 2];
+        assert!((point.1 - busy.cpu).abs() < 0.01 && point.0 % 10 == 0);
+        let chosen = journal.report(Metric::Cpu, KEEP as i64, Some(point.0));
+        assert_eq!(chosen.programs.len(), TOP);
+        let first = &chosen.programs[0];
+        assert!((first.total - f64::from(first.average) * 10.0).abs() < 0.01);
         // Часы перевели назад: записи «из будущего» не остаются.
         journal.add(&busy, 1000);
         assert!(journal.minutes.iter().all(|m| m.time < 1000));
