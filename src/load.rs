@@ -7,10 +7,12 @@ use std::time::Instant;
 
 use windows_sys::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2, D3DKMT_QUERYSTATISTICS,
-    D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_SEGMENT,
+    D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE,
+    D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER, D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+    D3DKMT_QUERYSTATISTICS_SEGMENT,
     D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryStatistics,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LUID};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LUID};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GetIfTable2Ex, MIB_IF_ROW2, MibIfTableNormal,
 };
@@ -19,6 +21,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+use windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
+
+use crate::sys::{Handle, ProcKey, Process};
 
 /// Скорости в байтах в секунду, загрузка в процентах.
 #[derive(Clone, Copy, Default, Debug)]
@@ -59,6 +64,9 @@ struct DiskCounters {
     time: i64,
 }
 
+/// Процесс, номер видеокарты и номер её блока.
+type NodeOf = (ProcKey, usize, u32);
+
 /// Помнит прошлые показания счётчиков: нагрузка — это разница между двумя замерами.
 pub struct Meter {
     last: Instant,
@@ -66,6 +74,8 @@ pub struct Meter {
     net: HashMap<u64, (u64, u64)>,
     adapters: Vec<LUID>,
     nodes: HashMap<(usize, u32), i64>,
+    /// Когда и сколько работали блоки видеокарты для каждого процесса.
+    users: (Option<Instant>, HashMap<NodeOf, i64>),
 }
 
 impl Meter {
@@ -76,6 +86,7 @@ impl Meter {
             net: HashMap::new(),
             adapters: adapters(),
             nodes: HashMap::new(),
+            users: (None, HashMap::new()),
         };
         meter.read();
         meter
@@ -119,6 +130,52 @@ impl Meter {
         }
         self.net = current;
         Some(sum)
+    }
+
+    /// Загрузка видеокарты по процессам. Первый замер только запоминает показания.
+    pub fn gpu_by_process(&mut self, processes: &mut [Process]) {
+        let now = Instant::now();
+        let seconds = self.users.0.replace(now).map(|t| (now - t).as_secs_f64());
+        let before = std::mem::take(&mut self.users.1);
+        let nodes: Vec<(LUID, u32)> = self
+            .adapters
+            .iter()
+            .map(|&adapter| {
+                let about = statistics(adapter, D3DKMT_QUERYSTATISTICS_ADAPTER, 0);
+                // SAFETY: на запрос ADAPTER функция заполняет именно это поле.
+                (adapter, about.map_or(0, |a| unsafe { a.QueryResult.AdapterInformation.NodeCount }))
+            })
+            .collect();
+        for p in processes {
+            let Ok(handle) = Handle::open(p.key, PROCESS_QUERY_INFORMATION) else { continue };
+            let mut busy = 0.0f64;
+            for (index, &(adapter, count)) in nodes.iter().enumerate() {
+                let ask = |kind, node| process_statistics(adapter, kind, node, handle.0);
+                // Большинство процессов видеокартой не пользуется.
+                if ask(D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER, 0).is_none() {
+                    continue;
+                }
+                for node in 0..count {
+                    let Some(data) = ask(D3DKMT_QUERYSTATISTICS_PROCESS_NODE, node) else {
+                        continue;
+                    };
+                    // SAFETY: на запрос PROCESS_NODE функция заполняет именно это поле.
+                    let time = unsafe { data.QueryResult.ProcessNodeInformation.RunningTime };
+                    let key = (p.key, index, node);
+                    if let (Some(old), Some(seconds)) = (before.get(&key), seconds) {
+                        // Время в единицах по 100 нс.
+                        busy = busy.max((time - old).max(0) as f64 / 1e5 / seconds.max(0.001));
+                    }
+                    self.users.1.insert(key, time);
+                }
+            }
+            p.gpu = seconds.map(|_| busy.min(100.0) as f32);
+        }
+    }
+
+    /// Столбец скрыт: старые показания больше не нужны.
+    pub fn forget_processes(&mut self) {
+        self.users = (None, HashMap::new());
     }
 
     fn gpu(&mut self, seconds: f64) -> Option<Gpu> {
@@ -251,8 +308,21 @@ fn adapters() -> Vec<LUID> {
 }
 
 fn statistics(adapter: LUID, kind: i32, index: u32) -> Option<D3DKMT_QUERYSTATISTICS> {
-    let mut query =
-        D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: adapter, ..Default::default() };
+    process_statistics(adapter, kind, index, null_mut())
+}
+
+fn process_statistics(
+    adapter: LUID,
+    kind: i32,
+    index: u32,
+    process: HANDLE,
+) -> Option<D3DKMT_QUERYSTATISTICS> {
+    let mut query = D3DKMT_QUERYSTATISTICS {
+        Type: kind,
+        AdapterLuid: adapter,
+        hProcess: process,
+        ..Default::default()
+    };
     // Номер блока и номер участка памяти лежат в одном и том же месте.
     query.Anonymous.QueryNode.NodeId = index;
     // SAFETY: структура нужного размера и доступна для записи.
@@ -283,6 +353,23 @@ mod tests {
         if let Some(gpu) = load.gpu {
             assert!((0.0..=100.0).contains(&gpu.busy) && gpu.memory_used <= gpu.memory_total);
         }
+    }
+
+    #[test]
+    fn splits_gpu_by_process() {
+        let mut meter = Meter::new();
+        let mut processes = crate::sys::Collector::new().sample().unwrap().processes;
+        meter.gpu_by_process(&mut processes);
+        assert!(processes.iter().all(|p| p.gpu.is_none()));
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        meter.gpu_by_process(&mut processes);
+        let elapsed = start.elapsed();
+        let known: Vec<f32> = processes.iter().filter_map(|p| p.gpu).collect();
+        println!("{elapsed:?}: известно {} из {}", known.len(), processes.len());
+        assert!(!known.is_empty() && known.iter().all(|v| (0.0..=100.0).contains(v)));
+        meter.forget_processes();
+        assert!(meter.users.1.is_empty());
     }
 
     /// Сравнение с nvidia-smi и счётчиками Windows глазами:

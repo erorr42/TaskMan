@@ -4,16 +4,24 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::sys::{ProcKey, Process};
+use crate::sys::{ProcKey, Process, Status};
 
+/// Столбец списка; по любому можно сортировать.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortBy {
     Name,
+    Status,
+    Publisher,
+    File,
     Pid,
+    User,
     Cpu,
     Memory,
     Io,
+    Gpu,
     Threads,
+    Handles,
+    Command,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,6 +154,22 @@ fn total(processes: &[Process], members: &[usize]) -> Process {
         sum.memory += p.memory;
         sum.io += p.io;
         sum.threads += p.threads;
+        sum.handles += p.handles;
+        sum.gpu = match (sum.gpu, p.gpu) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        sum.status = match (sum.status, p.status) {
+            (Status::Hung, _) | (_, Status::Hung) => Status::Hung,
+            (a, b) if a == b => a,
+            _ => Status::Running,
+        };
+        if sum.user != p.user {
+            sum.user = Arc::default();
+        }
+        if sum.publisher != p.publisher {
+            sum.publisher = Arc::default();
+        }
     }
     // Под одним именем файла бывают разные программы: тогда общее у них только оно.
     let mut titles = members.iter().map(|&i| &processes[i]).filter(|p| p.title != p.name);
@@ -154,6 +178,9 @@ fn total(processes: &[Process], members: &[usize]) -> Process {
         _ => Arc::clone(&sum.name),
     };
     sum.cpu = sum.cpu.min(100.0);
+    sum.gpu = sum.gpu.map(|v| v.min(100.0));
+    // Параметры у каждого процесса свои.
+    sum.command = Arc::default();
     sum
 }
 
@@ -219,6 +246,13 @@ fn sort(indices: &mut [usize], processes: &[Process], view: &View<'_>) {
             SortBy::Memory => a.memory.cmp(&b.memory),
             SortBy::Io => a.io.total_cmp(&b.io),
             SortBy::Threads => a.threads.cmp(&b.threads),
+            SortBy::Handles => a.handles.cmp(&b.handles),
+            SortBy::Gpu => a.gpu.unwrap_or(-1.0).total_cmp(&b.gpu.unwrap_or(-1.0)),
+            SortBy::Status => a.status.cmp(&b.status),
+            SortBy::File => text_order(&a.name, &b.name),
+            SortBy::Publisher => known_first(&a.publisher, &b.publisher, view.descending),
+            SortBy::User => known_first(&a.user, &b.user, view.descending),
+            SortBy::Command => known_first(&a.command, &b.command, view.descending),
         };
         let order = if view.descending { order.reverse() } else { order };
         // Равные строки держим в постоянном порядке, чтобы список не прыгал.
@@ -226,6 +260,13 @@ fn sort(indices: &mut [usize], processes: &[Process], view: &View<'_>) {
             .then_with(|| text_order(&a.name, &b.name))
             .then_with(|| a.key.pid.cmp(&b.key.pid))
     });
+}
+
+/// Пустые строки всегда внизу, в какую бы сторону ни сортировали.
+fn known_first(a: &str, b: &str, descending: bool) -> Ordering {
+    let empty = a.is_empty().cmp(&b.is_empty());
+    let empty = if descending { empty.reverse() } else { empty };
+    empty.then_with(|| text_order(a, b))
 }
 
 fn text_order(a: &str, b: &str) -> Ordering {
@@ -243,9 +284,8 @@ mod tests {
             name: name.into(),
             title: name.into(),
             cpu,
-            memory: 0,
-            io: 0.0,
             threads: 1,
+            ..Default::default()
         }
     }
 
@@ -323,6 +363,31 @@ mod tests {
         // Поиск по PID находит один процесс, и он показан без группы.
         let r = build("30", SortBy::Cpu, &expanded);
         assert_eq!((r.rows.len(), r.rows[0].is_group, r.matched), (1, false, 1));
+    }
+
+    #[test]
+    fn unknown_text_stays_below_and_groups_join_new_columns() {
+        let mut list = sample();
+        for (p, publisher) in list.iter_mut().zip(["", "Google", "Google", "Acme"]) {
+            p.publisher = publisher.into();
+            p.handles = 10;
+        }
+        list[1].gpu = Some(70.0);
+        list[2].gpu = Some(60.0);
+        list[2].status = Status::Hung;
+        let none = (HashSet::new(), HashSet::new());
+        let build = |descending, mode| {
+            let (collapsed, expanded) = (&none.0, &none.1);
+            let sort = SortBy::Publisher;
+            build_rows(&list, &View { search: "", sort, descending, mode, collapsed, expanded })
+        };
+        for (descending, first) in [(false, 3), (true, 1)] {
+            let rows = build(descending, Mode::List).rows;
+            assert_eq!((rows[0].index, rows[3].index), (first, 0));
+        }
+        let rows = build(false, Mode::Groups);
+        let t = &rows.groups.iter().find(|g| g.members.len() == 2).unwrap().total;
+        assert_eq!((t.gpu, t.handles, t.status, &*t.publisher), (Some(100.0), 20, Status::Hung, "Google"));
     }
 
     #[test]

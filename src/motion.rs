@@ -14,8 +14,8 @@ type RowId = (ProcKey, bool);
 
 struct Seen {
     since: f64,
-    /// Показанная яркость подсветки процессора и памяти.
-    heat: Option<[f32; 2]>,
+    /// Показанная яркость подсветки процессора, памяти и видеокарты.
+    heat: Option<[f32; 3]>,
 }
 
 #[derive(Default)]
@@ -52,7 +52,7 @@ impl Motion {
     }
 
     /// Яркость подсветки на этом кадре; `seconds` — время с прошлого.
-    pub fn heat(&mut self, id: RowId, target: [f32; 2], seconds: f32, animate: bool) -> [f32; 2] {
+    pub fn heat(&mut self, id: RowId, target: [f32; 3], seconds: f32, animate: bool) -> [f32; 3] {
         let Some(seen) = self.rows.get_mut(&id) else { return target };
         let shown = match seen.heat {
             Some(shown) if animate => {

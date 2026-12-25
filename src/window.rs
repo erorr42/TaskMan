@@ -1,20 +1,25 @@
 //! Окно: события winit передаются в egui, готовый кадр выводится через GDI.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use egui::ViewportCommand;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    DWMWA_BORDER_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, GetMonitorInfoW, HDC,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SetDIBitsToDevice,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, ScreenToClient,
+    SetDIBitsToDevice,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetSystemMetrics, SM_CXICON, SM_CXSMICON,
-    SW_SHOWMAXIMIZED, SYSTEM_METRICS_INDEX, SetWindowLongPtrW, ShowWindow, WM_ERASEBKGND, WNDPROC,
+    CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetSystemMetrics, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IsZoomed, SM_CXICON, SM_CXSMICON, SW_SHOWMAXIMIZED, SYSTEM_METRICS_INDEX,
+    SetWindowLongPtrW, ShowWindow, WM_ERASEBKGND, WM_NCHITTEST, WNDPROC,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -22,16 +27,19 @@ use winit::event::{KeyEvent, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-use winit::window::{Icon, Window, WindowId};
+use winit::window::{Icon, Window, WindowId, WindowLevel};
 
 use crate::raster::{Area, Canvas};
 use crate::shell;
+use crate::title::Caption;
 
 pub struct Settings {
     pub title: &'static str,
     /// Размер не развёрнутого окна.
     pub size: [f64; 2],
     pub maximized: bool,
+    /// Держать поверх других окон.
+    pub on_top: bool,
     pub min_size: [f64; 2],
     /// Номер значка в ресурсах exe.
     pub icon: u16,
@@ -61,6 +69,8 @@ struct Runner<F> {
     /// Кадр попросили мы сами, а не Windows.
     ours: bool,
     modifiers: ModifiersState,
+    /// Нажата наша кнопка «Закрыть».
+    closing: bool,
 }
 
 struct Open {
@@ -69,6 +79,8 @@ struct Open {
     input: egui_winit::State,
     canvas: Canvas,
     shown: bool,
+    /// Windows 11 сама обводит окно тонкой линией, в Windows 10 её рисуем мы.
+    draw_edge: bool,
     /// Когда кадр последний раз выводился целиком.
     whole: Instant,
 }
@@ -99,6 +111,7 @@ pub fn run(
         frame: frame_time(None),
         ours: false,
         modifiers: ModifiersState::empty(),
+        closing: false,
     };
     event_loop.run_app(&mut runner)?;
     Ok((runner.settings.size, runner.settings.maximized))
@@ -143,7 +156,18 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
             let points = egui::vec2(points.width, points.height);
             input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points));
         }
-        let mut output = self.ctx.run_ui(input, &mut self.ui);
+        let maximized =
+            if open.shown { open.window.is_maximized() } else { self.settings.maximized };
+        input.viewports.entry(input.viewport_id).or_default().maximized = Some(maximized);
+        let edge = open.draw_edge && !maximized;
+        let ui = &mut self.ui;
+        let mut output = self.ctx.run_ui(input, |root| {
+            ui(root);
+            if edge {
+                draw_edge(root.ctx());
+            }
+        });
+        set_caption(self.ctx.data(|d| d.get_temp(Caption::id())), output.pixels_per_point);
         for command in &output.platform_output.commands {
             if let egui::OutputCommand::CopyText(text) = command {
                 shell::set_clipboard_text(open.hwnd, text);
@@ -180,10 +204,27 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
             .map(|v| v.repaint_delay)
             .min()
             .unwrap_or(Duration::MAX);
+        // Сворачивание и разворачивание присылают новые события, поэтому это в самом конце.
+        for command in output.viewport_output.into_values().flat_map(|v| v.commands) {
+            match command {
+                ViewportCommand::Close => self.closing = true,
+                ViewportCommand::Minimized(on) => open.window.set_minimized(on),
+                ViewportCommand::Maximized(on) => open.window.set_maximized(on),
+                ViewportCommand::WindowLevel(level) => {
+                    let on_top = level == egui::WindowLevel::AlwaysOnTop;
+                    open.window.set_window_level(window_level(on_top));
+                }
+                _ => {}
+            }
+        }
         if let Some(when) = Instant::now().checked_add(delay) {
             self.schedule(when);
         }
     }
+}
+
+fn window_level(on_top: bool) -> WindowLevel {
+    if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }
 }
 
 impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
@@ -206,6 +247,10 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_window_icon(icon(self.settings.icon, SM_CXSMICON))
             .with_taskbar_icon(icon(self.settings.icon, SM_CXICON))
+            .with_window_level(window_level(self.settings.on_top))
+            // Верхнюю полосу рисует сама программа, тень и анимации остаются от Windows.
+            .with_decorations(false)
+            .with_undecorated_shadow(true)
             .with_visible(false);
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
@@ -230,7 +275,8 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
             window.theme(),
             Some(2048),
         );
-        self.open = Some(Open { window, hwnd, input, canvas: Canvas::default(), shown: false, whole: Instant::now() });
+        self.open = Some(Open { window, hwnd, input, canvas: Canvas::default(), shown: false, draw_edge: !has_system_edge(hwnd), whole: Instant::now() });
+        take_over(hwnd);
         self.follow_monitor();
         // Скрытому окну Windows не присылает запрос на рисование.
         self.redraw();
@@ -260,7 +306,13 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::CloseRequested => return event_loop.exit(),
-            WindowEvent::RedrawRequested => return self.redraw(),
+            WindowEvent::RedrawRequested => {
+                self.redraw();
+                if self.closing {
+                    event_loop.exit();
+                }
+                return;
+            }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => self.follow_monitor(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::KeyboardInput { event, .. } if is_paste(event, self.modifiers) => {
@@ -328,45 +380,151 @@ fn maximized_size(window: &Window, hwnd: isize) -> Option<PhysicalSize<u32>> {
     (ok != 0).then(|| PhysicalSize::new((work.right - work.left) as u32, height))
 }
 
+/// Умеет ли Windows обводить окно сама. Так умеет только Windows 11.
+fn has_system_edge(hwnd: isize) -> bool {
+    let mut color = 0u32;
+    // SAFETY: указатель и размер описывают локальную переменную.
+    unsafe {
+        let size = size_of::<u32>() as u32;
+        let value = (&raw mut color).cast();
+        DwmGetWindowAttribute(hwnd as HWND, DWMWA_BORDER_COLOR as u32, value, size) >= 0
+    }
+}
+
+fn draw_edge(ctx: &egui::Context) {
+    let layer = egui::LayerId::new(egui::Order::Debug, egui::Id::unique("edge"));
+    let pixel = 1.0 / ctx.pixels_per_point();
+    let mut rect = ctx.content_rect();
+    // Самый нижний ряд пикселей у окна без рамки не виден.
+    rect.max.y -= pixel;
+    let color = ctx.global_style().visuals.widgets.noninteractive.bg_stroke.color;
+    let stroke = egui::Stroke::new(pixel, color);
+    ctx.layer_painter(layer).rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
+}
+
+/// Что нужно нашему обработчику сообщений окна.
+struct Hook {
+    /// Обработчик winit.
+    previous: WNDPROC,
+    /// Готовый кадр. Заполнен только на время показа окна.
+    opening: Option<*const Canvas>,
+    zones: Zones,
+}
+
+/// Полоса, за которую окно таскают, и кнопки на ней. В пикселях от угла окна.
+#[derive(Default)]
+struct Zones {
+    bar: Option<egui::Rect>,
+    buttons: Vec<egui::Rect>,
+    /// Толщина края, за который меняют размер.
+    edge: f32,
+}
+
+impl Zones {
+    /// Чем считать точку окна. Windows сама таскает окно за «заголовок», разворачивает его
+    /// двойным щелчком и меняет размер за «края».
+    fn part(&self, x: f32, y: f32, width: f32, height: f32, maximized: bool) -> u32 {
+        if !maximized {
+            let (left, right) = (x < self.edge, x >= width - self.edge);
+            let (top, bottom) = (y < self.edge, y >= height - self.edge);
+            match (left, right, top, bottom) {
+                (true, _, true, _) => return HTTOPLEFT,
+                (_, true, true, _) => return HTTOPRIGHT,
+                (true, _, _, true) => return HTBOTTOMLEFT,
+                (_, true, _, true) => return HTBOTTOMRIGHT,
+                (true, ..) => return HTLEFT,
+                (_, true, ..) => return HTRIGHT,
+                (_, _, true, _) => return HTTOP,
+                (.., true) => return HTBOTTOM,
+                _ => {}
+            }
+        }
+        let at = egui::pos2(x, y);
+        let on_button = self.buttons.iter().any(|b| b.contains(at));
+        match self.bar.is_some_and(|bar| bar.contains(at)) && !on_button {
+            true => HTCAPTION,
+            false => HTCLIENT,
+        }
+    }
+}
+
 thread_local! {
-    /// Прежний обработчик окна и готовый кадр. Заполнено только на время показа окна.
-    static OPENING: Cell<Option<(WNDPROC, *const Canvas)>> = const { Cell::new(None) };
+    static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+}
+
+/// Ставит свой обработчик перед обработчиком winit.
+fn take_over(hwnd: isize) {
+    // SAFETY: окно принадлежит этому потоку, обработчик имеет нужную сигнатуру,
+    // а прежний адрес вернула сама Windows. Пока HOOK пуст, сообщений обработчику не будет:
+    // они приходят только в этот же поток.
+    unsafe {
+        let ours = window_proc as *const () as usize;
+        let previous = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, ours as _);
+        let previous = std::mem::transmute::<usize, WNDPROC>(previous as usize);
+        let hook = Hook { previous, opening: None, zones: Zones::default() };
+        HOOK.with_borrow_mut(|h| *h = Some(hook));
+    }
+}
+
+fn set_caption(caption: Option<Caption>, scale: f32) {
+    let Some(caption) = caption else { return };
+    let zones = Zones {
+        bar: Some(caption.bar * scale),
+        buttons: caption.buttons.into_iter().map(|b| b * scale).collect(),
+        edge: 5.0 * scale,
+    };
+    HOOK.with_borrow_mut(|h| {
+        if let Some(hook) = h {
+            hook.zones = zones;
+        }
+    });
+}
+
+fn set_opening(canvas: Option<*const Canvas>) {
+    HOOK.with_borrow_mut(|h| {
+        if let Some(hook) = h {
+            hook.opening = canvas;
+        }
+    });
 }
 
 /// Показ окна занимает у Windows около 20 мс, и всё это время оно уже видно.
 /// Поэтому кадр выводится изнутри показа, когда система просит закрасить фон.
 fn show_with_content(window: &Window, hwnd: isize, canvas: &Canvas, maximized: bool) {
-    // SAFETY: окно принадлежит этому потоку, обработчик имеет нужную сигнатуру,
-    // а winit возвращается на место сразу после показа. canvas живёт дольше вызова.
-    unsafe {
-        let ours = first_paint as *const () as usize;
-        let previous = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, ours as _);
-        let show = || {
-            if maximized {
-                // winit умеет разворачивать только видимое окно, было бы заметно мигание.
-                ShowWindow(hwnd as HWND, SW_SHOWMAXIMIZED);
-            }
-            window.set_visible(true);
-        };
-        if previous == 0 {
-            show();
-            return;
-        }
-        OPENING.set(Some((std::mem::transmute::<usize, WNDPROC>(previous as usize), canvas)));
-        show();
-        SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, previous);
-        OPENING.set(None);
+    set_opening(Some(canvas));
+    if maximized {
+        // winit умеет разворачивать только видимое окно, было бы заметно мигание.
+        // SAFETY: окно принадлежит этому потоку.
+        unsafe { ShowWindow(hwnd as HWND, SW_SHOWMAXIMIZED) };
     }
+    window.set_visible(true);
+    set_opening(None);
 }
 
-unsafe extern "system" fn first_paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // SAFETY: OPENING заполнено до конца показа, указатель на кадр в это время верен;
-    // для WM_ERASEBKGND wParam — контекст рисования этого окна.
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let state = HOOK.with_borrow(|h| h.as_ref().map(|hook| (hook.previous, hook.opening)));
+    // SAFETY: указатель на кадр верен, пока он записан в HOOK; для WM_ERASEBKGND
+    // wParam — контекст рисования этого окна; прежний обработчик вернула Windows.
     unsafe {
-        match OPENING.get() {
-            Some((_, canvas)) if msg == WM_ERASEBKGND => {
+        match state {
+            Some((_, Some(canvas))) if msg == WM_ERASEBKGND => {
                 blit(w as HDC, &*canvas, (*canvas).whole());
                 1
+            }
+            Some(_) if msg == WM_NCHITTEST => {
+                // Координаты со знаком: слева от главного экрана они отрицательные.
+                let mut at = POINT { x: i32::from(l as i16), y: i32::from((l >> 16) as i16) };
+                let mut client = RECT::default();
+                ScreenToClient(hwnd, &mut at);
+                GetClientRect(hwnd, &mut client);
+                let maximized = IsZoomed(hwnd) != 0;
+                let part = HOOK.with_borrow(|h| {
+                    h.as_ref().map_or(HTCLIENT, |hook| {
+                        let (width, height) = (client.right as f32, client.bottom as f32);
+                        hook.zones.part(at.x as f32, at.y as f32, width, height, maximized)
+                    })
+                });
+                part as LRESULT
             }
             Some((previous, _)) => CallWindowProcW(previous, hwnd, msg, w, l),
             None => DefWindowProcW(hwnd, msg, w, l),
@@ -439,6 +597,32 @@ mod tests {
             assert!((per_second(hertz) - frames).abs() < 1.0, "{hertz}: {}", per_second(hertz));
         }
         assert_eq!(frame_time(None), frame_time(Some(60_000)));
+    }
+
+    #[test]
+    fn window_is_dragged_and_resized_by_its_parts() {
+        let rect = |x, w| egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::vec2(w, 40.0));
+        let zones =
+            Zones { bar: Some(rect(0.0, 900.0)), buttons: vec![rect(856.0, 44.0)], edge: 5.0 };
+        let part = |x, y, maximized| zones.part(x, y, 900.0, 600.0, maximized);
+        for (x, y, expected) in [
+            (400.0, 20.0, HTCAPTION),
+            (880.0, 20.0, HTCLIENT),
+            (400.0, 300.0, HTCLIENT),
+            (1.0, 1.0, HTTOPLEFT),
+            (899.0, 1.0, HTTOPRIGHT),
+            (1.0, 599.0, HTBOTTOMLEFT),
+            (899.0, 599.0, HTBOTTOMRIGHT),
+            (1.0, 300.0, HTLEFT),
+            (899.0, 300.0, HTRIGHT),
+            (400.0, 1.0, HTTOP),
+            (400.0, 599.0, HTBOTTOM),
+        ] {
+            assert_eq!(part(x, y, false), expected, "{x},{y}");
+        }
+        // У развёрнутого окна краёв нет: угол экрана попадает прямо в «Закрыть».
+        assert_eq!(part(899.0, 0.0, true), HTCLIENT);
+        assert_eq!(part(1.0, 1.0, true), HTCAPTION);
     }
 
     /// Вывод по частям даёт ту же картинку, что и целиком. Рисуем в память, без окна.

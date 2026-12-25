@@ -19,12 +19,13 @@ mod store;
 mod sys;
 mod tabs;
 mod tasks;
+mod title;
 mod tray;
 mod window;
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,55 @@ const HEAT_COLOR: Color32 = Color32::from_rgb(240, 130, 20);
 const OPEN_LOCATION: &str = "Открыть расположение файла";
 const KILL_COLOR: Color32 = Color32::from_rgb(190, 50, 50);
 
+const COLUMNS: [(SortBy, &str); 13] = [
+    (SortBy::Name, "Имя"),
+    (SortBy::Status, "Состояние"),
+    (SortBy::Publisher, "Издатель"),
+    (SortBy::File, "Имя файла"),
+    (SortBy::Pid, "PID"),
+    (SortBy::User, "Пользователь"),
+    (SortBy::Cpu, "ЦП"),
+    (SortBy::Memory, "Память"),
+    (SortBy::Io, "Чтение/запись"),
+    (SortBy::Gpu, "GPU"),
+    (SortBy::Threads, "Потоки"),
+    (SortBy::Handles, "Дескрипторы"),
+    (SortBy::Command, "Командная строка"),
+];
+/// Уже этого столбец с именем не бывает: дальше таблица прокручивается вбок.
+const MIN_NAME: f32 = 160.0;
+/// Чтобы текст не прилипал к числу в соседнем столбце.
+const TEXT_INDENT: f32 = 10.0;
+
+/// Ширина столбца; у имени — всё оставшееся место.
+fn width(column: SortBy) -> f32 {
+    match column {
+        SortBy::Name => MIN_NAME,
+        SortBy::Status => 115.0,
+        SortBy::Publisher => 170.0,
+        SortBy::File => 150.0,
+        SortBy::Pid => 60.0,
+        SortBy::User => 125.0,
+        SortBy::Cpu => 65.0,
+        SortBy::Memory => 95.0,
+        SortBy::Io => 120.0,
+        SortBy::Gpu => 65.0,
+        SortBy::Threads => 70.0,
+        SortBy::Handles => 110.0,
+        SortBy::Command => 360.0,
+    }
+}
+
+/// Столбцы с текстом выравниваются влево, с числами — вправо.
+fn is_text(column: SortBy) -> bool {
+    use SortBy::{Command, File, Name, Publisher, Status, User};
+    matches!(column, Name | Status | Publisher | File | User | Command)
+}
+
+/// Что фоновому потоку собирать дополнительно, пока показан нужный столбец.
+const WANT_GPU: u8 = 1;
+const WANT_STATUS: u8 = 2;
+
 fn main() -> Result<(), winit::error::EventLoopError> {
     admin::wait_for_previous(std::env::args());
     let is_admin = admin::is_admin();
@@ -77,6 +127,7 @@ fn main() -> Result<(), winit::error::EventLoopError> {
             title: if is_admin { "Диспетчер процессов (администратор)" } else { "Диспетчер процессов" },
             size: saved.size,
             maximized: saved.maximized,
+            on_top: saved.on_top,
             min_size: prefs::MIN_SIZE,
             icon: 1,
         },
@@ -140,6 +191,7 @@ fn collect(
     ctx: egui::Context,
     hwnd: Arc<AtomicIsize>,
     tray: Arc<OnceLock<Tray>>,
+    wanted: Arc<AtomicU8>,
     out: Output,
     wake: Receiver<()>,
 ) {
@@ -160,7 +212,21 @@ fn collect(
         }
         let start = Instant::now();
         let load = meter.read();
-        let sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
+        let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
+        if let Ok(snapshot) = &mut sample {
+            let wanted = wanted.load(Ordering::Relaxed);
+            if wanted & WANT_GPU != 0 {
+                meter.gpu_by_process(&mut snapshot.processes);
+            } else {
+                meter.forget_processes();
+            }
+            if wanted & WANT_STATUS != 0 {
+                let hung = sys::hung_processes();
+                for p in snapshot.processes.iter_mut().filter(|p| hung.contains(&p.key.pid)) {
+                    p.status = sys::Status::Hung;
+                }
+            }
+        }
         let window = hwnd.load(Ordering::Relaxed);
         if window != 0
             && tray.get().is_none()
@@ -205,6 +271,12 @@ struct App {
     /// Первый кадр ждёт первый снимок, чтобы окно открылось сразу со списком.
     await_first: bool,
     wake: Sender<()>,
+    /// Биты `WANT_…`.
+    wanted: Arc<AtomicU8>,
+    columns: Vec<SortBy>,
+    memory_percent: bool,
+    show_graphs: bool,
+    on_top: bool,
     snapshot: Snapshot,
     graphs: Graphs,
     motion: Motion,
@@ -253,8 +325,11 @@ impl App {
         let icons = Icons::start(ctx.clone());
         let names = Names::start(ctx.clone());
         let window = Arc::clone(&hwnd);
-        std::thread::spawn(move || collect(ctx, window, tray, out, wake_rx));
+        let wanted: Arc<AtomicU8> = Arc::default();
+        let collected = Arc::clone(&wanted);
+        std::thread::spawn(move || collect(ctx, window, tray, collected, out, wake_rx));
         Self {
+            wanted,
             await_first: true,
             animate: windows_animates(),
             icons,
@@ -269,6 +344,11 @@ impl App {
             samples,
             await_first: false,
             wake,
+            wanted: Arc::default(),
+            columns: Prefs::default().columns,
+            memory_percent: false,
+            show_graphs: true,
+            on_top: false,
             snapshot: Snapshot::default(),
             graphs: Graphs::default(),
             motion: Motion::default(),
@@ -309,7 +389,31 @@ impl App {
         self.descending = prefs.descending;
         self.mode = prefs.mode;
         self.graphs.show_cores = prefs.cores;
+        self.show_graphs = prefs.graphs;
+        self.on_top = prefs.on_top;
+        self.memory_percent = prefs.memory_percent;
+        self.columns.clone_from(&prefs.columns);
+        self.mark_wanted();
         self.dirty = true;
+    }
+
+    fn mark_wanted(&self) -> u8 {
+        let bit = |column, bit| if self.columns.contains(&column) { bit } else { 0 };
+        let wanted = bit(SortBy::Gpu, WANT_GPU) | bit(SortBy::Status, WANT_STATUS);
+        self.wanted.swap(wanted, Ordering::Relaxed)
+    }
+
+    fn shows_launches(&self) -> bool {
+        self.columns.iter().any(|c| matches!(c, SortBy::User | SortBy::Command))
+    }
+
+    /// Набор столбцов изменился: данные для новых нужны сразу, а не через секунду.
+    fn want_columns(&mut self) {
+        let before = self.mark_wanted();
+        if self.wanted.load(Ordering::Relaxed) & !before != 0 {
+            let _ = self.wake.send(());
+        }
+        self.names.update(&self.snapshot.processes, self.shows_launches());
     }
 
     fn prefs(&self, size: [f64; 2]) -> Prefs {
@@ -320,6 +424,10 @@ impl App {
             descending: self.descending,
             mode: self.mode,
             cores: self.graphs.show_cores,
+            graphs: self.show_graphs,
+            on_top: self.on_top,
+            memory_percent: self.memory_percent,
+            columns: self.columns.clone(),
         }
     }
 
@@ -339,7 +447,8 @@ impl App {
                         continue;
                     }
                     self.icons.forget_closed(snapshot.processes.iter().map(|p| p.key));
-                    self.names.update(&snapshot.processes);
+                    let launches = self.shows_launches();
+                    self.names.update(&snapshot.processes, launches);
                     self.names.apply(&mut snapshot.processes);
                     self.snapshot = snapshot;
                     self.dirty = true;
@@ -496,8 +605,10 @@ impl App {
 
     fn header(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        self.graphs.show(ui, &self.snapshot);
-        ui.add_space(6.0);
+        if self.show_graphs {
+            self.graphs.show(ui, &self.snapshot);
+            ui.add_space(6.0);
+        }
         ui.horizontal(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -548,14 +659,6 @@ impl App {
     }
 
     fn table(&mut self, ui: &mut Ui) {
-        const COLUMNS: [(SortBy, &str); 6] = [
-            (SortBy::Name, "Имя"),
-            (SortBy::Pid, "PID"),
-            (SortBy::Cpu, "ЦП"),
-            (SortBy::Memory, "Память"),
-            (SortBy::Io, "Чтение/запись"),
-            (SortBy::Threads, "Потоки"),
-        ];
         let mut action = None;
         self.icons.set_scale(ui.ctx().pixels_per_point());
         let icons = &self.icons;
@@ -569,27 +672,40 @@ impl App {
         let mem_total = self.snapshot.mem_total.max(1) as f32;
         let (selected, collapsed, expanded) = (self.selected, &self.collapsed, &self.expanded);
         let (sort, descending) = (self.sort, self.descending);
+        let (columns, memory_percent) = (&self.columns, self.memory_percent);
+        let mut choose_columns = false;
 
-        TableBuilder::new(ui)
+        // Если столбцов слишком много, таблица прокручивается вбок.
+        let gaps = ui.spacing().item_spacing.x * (columns.len() - 1) as f32;
+        let needed = columns.iter().map(|&c| width(c)).sum::<f32>() + gaps;
+        let total = ui.available_width().max(needed);
+        egui::ScrollArea::horizontal().auto_shrink(false).show(ui, |ui| {
+        ui.set_max_width(total);
+        ui.set_min_width(total);
+        let mut table = TableBuilder::new(ui)
             .striped(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
-            .auto_shrink(false)
-            .column(Column::remainder().at_least(200.0).clip(true))
-            .column(Column::exact(70.0))
-            .column(Column::exact(75.0))
-            .column(Column::exact(100.0))
-            .column(Column::exact(130.0))
-            .column(Column::exact(80.0))
+            .auto_shrink(false);
+        for &column in columns {
+            table = table.column(match column {
+                SortBy::Name => Column::remainder().at_least(MIN_NAME).clip(true),
+                _ => Column::exact(width(column)).clip(is_text(column)),
+            });
+        }
+        table
             .header(24.0, |mut header| {
-                for (by, title) in COLUMNS {
+                for (by, title) in COLUMNS.into_iter().filter(|(c, _)| columns.contains(c)) {
                     let (_, cell) = header.col(|ui| {
-                        let layout = if by == SortBy::Name {
+                        let layout = if is_text(by) {
                             Layout::left_to_right(Align::Center)
                         } else {
                             Layout::right_to_left(Align::Center)
                         };
                         ui.with_layout(layout, |ui| {
+                            if is_text(by) && by != SortBy::Name {
+                                ui.add_space(TEXT_INDENT);
+                            }
                             let arrow = match (sort == by, descending) {
                                 (false, _) => "",
                                 (true, true) => " ▼",
@@ -602,6 +718,7 @@ impl App {
                     if cell.clicked() {
                         new_sort = Some(by);
                     }
+                    choose_columns |= cell.secondary_clicked();
                 }
             })
             .body(|body| {
@@ -615,8 +732,12 @@ impl App {
                     };
                     let id = (p.key, row.is_group);
                     let opacity = if moving { motion.opacity(id, now) } else { 1.0 };
-                    let targets = [heat(p.cpu / 100.0), heat(p.memory as f32 / mem_total)];
-                    let [cpu_heat, memory_heat] = motion.heat(id, targets, passed, moving);
+                    let targets = [
+                        heat(p.cpu / 100.0),
+                        heat(p.memory as f32 / mem_total),
+                        heat(p.gpu.unwrap_or(0.0) / 100.0),
+                    ];
+                    let [cpu_heat, memory_heat, gpu_heat] = motion.heat(id, targets, passed, moving);
                     let is_selected = group.is_none() && selected == Some(p.key);
                     line.set_selected(is_selected);
                     line.col(|ui| {
@@ -648,34 +769,48 @@ impl App {
                             label.on_hover_text(&*p.name);
                         }
                     });
-                    line.col(|ui| {
-                        ui.multiply_opacity(opacity);
-                        if group.is_none() {
-                            number(ui, p.key.pid.to_string(), true);
-                        }
-                    });
-                    line.col(|ui| {
-                        ui.multiply_opacity(opacity);
-                        if !is_selected {
-                            heat_cell(ui, cpu_heat);
-                        }
-                        number(ui, format!("{:.1}%", p.cpu), p.cpu >= 0.05);
-                    });
-                    line.col(|ui| {
-                        ui.multiply_opacity(opacity);
-                        if !is_selected {
-                            heat_cell(ui, memory_heat);
-                        }
-                        number(ui, format!("{:.1} МБ", p.memory as f64 / 1048576.0), true);
-                    });
-                    line.col(|ui| {
-                        ui.multiply_opacity(opacity);
-                        number(ui, speed(p.io), p.io >= 1.0);
-                    });
-                    line.col(|ui| {
-                        ui.multiply_opacity(opacity);
-                        number(ui, p.threads.to_string(), true);
-                    });
+                    for &column in &columns[1..] {
+                        line.col(|ui| {
+                            ui.multiply_opacity(opacity);
+                            match column {
+                                SortBy::Name => {}
+                                SortBy::Status => text(ui, p.status.text()),
+                                SortBy::Publisher => text(ui, &p.publisher),
+                                SortBy::File => text(ui, &p.name),
+                                SortBy::User => text(ui, &p.user),
+                                SortBy::Command => text(ui, &p.command),
+                                SortBy::Pid if group.is_some() => {}
+                                SortBy::Pid => number(ui, p.key.pid.to_string(), true),
+                                SortBy::Cpu => {
+                                    if !is_selected {
+                                        heat_cell(ui, cpu_heat);
+                                    }
+                                    number(ui, format!("{:.1}%", p.cpu), p.cpu >= 0.05);
+                                }
+                                SortBy::Memory => {
+                                    if !is_selected {
+                                        heat_cell(ui, memory_heat);
+                                    }
+                                    let memory = p.memory as f32;
+                                    let shown = match memory_percent {
+                                        true => format!("{:.1}%", memory / mem_total * 100.0),
+                                        false => format!("{:.1} МБ", memory / 1048576.0),
+                                    };
+                                    number(ui, shown, true);
+                                }
+                                SortBy::Io => number(ui, speed(p.io), p.io >= 1.0),
+                                SortBy::Gpu => {
+                                    if !is_selected {
+                                        heat_cell(ui, gpu_heat);
+                                    }
+                                    let shown = p.gpu.map_or("–".into(), |v| format!("{v:.1}%"));
+                                    number(ui, shown, p.gpu.is_some_and(|v| v >= 0.05));
+                                }
+                                SortBy::Threads => number(ui, p.threads.to_string(), true),
+                                SortBy::Handles => number(ui, p.handles.to_string(), true),
+                            }
+                        });
+                    }
 
                     let response = line.response();
                     if let Some(group) = group {
@@ -732,7 +867,9 @@ impl App {
                     });
                 });
             });
+        });
 
+        self.header_menu(ui, choose_columns);
         if !missing_icons.is_empty() {
             self.icons.request(missing_icons);
         }
@@ -740,7 +877,7 @@ impl App {
             self.descending = if self.sort == by {
                 !self.descending
             } else {
-                !matches!(by, SortBy::Name | SortBy::Pid)
+                by == SortBy::Status || !(is_text(by) || by == SortBy::Pid)
             };
             self.sort = by;
             self.dirty = true;
@@ -754,6 +891,19 @@ impl App {
         if self.dirty {
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Меню общее для всех заголовков: столбец, на котором его открыли, может исчезнуть.
+    fn header_menu(&mut self, ui: &Ui, open: bool) {
+        let id = egui::Id::unique("header_menu");
+        egui::Popup::new(id, ui.ctx().clone(), egui::PopupAnchor::Pointer, ui.layer_id())
+            .kind(egui::PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .style(egui::containers::menu::menu_style)
+            .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+            .at_pointer_fixed()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| self.column_menu(ui));
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -810,7 +960,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
         self.receive();
-        let gliding = self.graphs.advance(self.passed, self.moving && self.tab == Tab::Processes);
+        let gliding = self.graphs.advance(self.passed, self.moving && self.show_graphs && self.tab == Tab::Processes);
         let fading = self.motion.is_fading(self.now) || self.now - self.tab_since < motion::FADE;
         if self.moving && fading {
             ctx.request_repaint();
@@ -830,7 +980,8 @@ impl App {
                 self.apply(Action::Details(key));
             }
         }
-        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(0.0);
+        egui::Panel::top("tabs").frame(frame).show(ui, |ui| self.title_bar(ui));
         // Вкладка могла только что смениться, поэтому прозрачность считаем после щелчка.
         let opacity = if self.moving { fade(self.now - self.tab_since) } else { 1.0 };
         if self.tab == Tab::Processes {
@@ -892,6 +1043,14 @@ fn icon(ui: &mut Ui, texture: Option<&egui::TextureHandle>) {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         mesh.add_rect_with_uv(Rect::from_min_size(min, rect.size()), uv, Color32::WHITE);
         ui.painter().add(mesh);
+    }
+}
+
+/// Не поместившийся текст обрезается, а целиком виден при наведении.
+fn text(ui: &mut Ui, text: &str) {
+    if !text.is_empty() {
+        ui.add_space(TEXT_INDENT);
+        ui.add(Label::new(text).selectable(false).truncate());
     }
 }
 

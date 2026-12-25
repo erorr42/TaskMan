@@ -14,6 +14,8 @@ struct Harness {
     pause: Duration,
     dropped: Vec<egui::DroppedFileHandle>,
     hovered: Vec<egui::HoveredFile>,
+    /// О чём программа попросила окно.
+    commands: Vec<egui::ViewportCommand>,
 }
 
 impl Harness {
@@ -30,6 +32,7 @@ impl Harness {
             pause: Duration::MAX,
             dropped: Vec::new(),
             hovered: Vec::new(),
+            commands: Vec::new(),
         };
         h.settle();
         h
@@ -48,6 +51,7 @@ impl Harness {
         };
         let mut output = self.ctx.run_ui(input, |ui| self.app.show(ui));
         self.pause = output.viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+        self.commands.extend(output.viewport_output.values().flat_map(|v| v.commands.clone()));
         self.texts.clear();
         for clipped in output.shapes.drain(..) {
             gather(&clipped.shape, &mut self.texts);
@@ -82,8 +86,17 @@ impl Harness {
         self.texts.iter().any(|(t, _)| t.contains(part))
     }
 
+    /// Кнопки верхней полосы без надписей, их находим по имени.
+    fn press(&mut self, id: &str) {
+        let button = self.ctx.read_response(egui::Id::unique(id));
+        self.click_at(button.unwrap_or_else(|| panic!("нет кнопки {id}")).rect.center(), PointerButton::Primary);
+    }
+
     fn click_with(&mut self, text: &str, button: PointerButton) {
-        let pos = self.position(text);
+        self.click_at(self.position(text), button);
+    }
+
+    fn click_at(&mut self, pos: Pos2, button: PointerButton) {
         let press = |pressed| Event::PointerButton {
             pos,
             button,
@@ -138,8 +151,8 @@ fn process(pid: u32, parent: u32, name: &str, cpu: f32, memory: u64) -> Process 
         title: name.into(),
         cpu,
         memory,
-        io: 0.0,
         threads: 1,
+        ..Default::default()
     }
 }
 
@@ -409,12 +422,135 @@ fn restored_window_catches_up_at_once() {
 /// Саму кнопку тест не нажимает: она показала бы запрос Windows.
 #[test]
 fn admin_button_is_offered_only_without_rights() {
+    let hint = |h: &mut Harness| {
+        let at = h.ctx.read_response(egui::Id::unique("admin")).unwrap().rect.center();
+        h.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+    };
     let mut h = Harness::new(fake());
-    assert!(h.shows("Перезапустить от имени администратора"));
+    hint(&mut h);
+    assert!(h.shows("Перезапустить от имени администратора"), "{:?}", h.texts);
     h.app.is_admin = true;
     h.click("Кто держит файл");
-    assert!(h.shows("Администратор") && !h.shows("Перезапустить"));
     assert!(h.shows("перетаскивание не работает"));
+    hint(&mut h);
+    assert!(h.shows("запущена от имени администратора") && !h.shows("Перезапустить"));
+    h.press("admin");
+    assert!(!h.app.restarting.load(Ordering::Relaxed));
+}
+
+#[test]
+fn window_buttons_work_even_over_dialog() {
+    use egui::ViewportCommand::{Close, Maximized, Minimized};
+    let mut h = Harness::new(fake());
+    h.click("beta.exe");
+    h.key(Key::Delete, Modifiers::NONE);
+    for (id, expected) in
+        [("minimize", Minimized(true)), ("maximize", Maximized(true)), ("close", Close)]
+    {
+        h.commands.clear();
+        h.press(id);
+        assert!(h.commands.contains(&expected), "{id}: {:?}", h.commands);
+        assert!(h.app.confirm.is_some(), "диалог закрылся сам");
+    }
+}
+
+#[test]
+fn top_buttons_change_view_and_are_remembered() {
+    let mut h = Harness::new(fake());
+    h.press("graphs");
+    assert!(!h.shows("Процессор") && h.shows("beta.exe"));
+    h.press("pin");
+    let top = egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop);
+    assert!(h.commands.contains(&top));
+    let saved = h.app.prefs([900.0, 680.0]);
+    assert!(saved.on_top && !saved.graphs);
+    let mut next = Harness::new(fake());
+    next.app.use_prefs(&saved);
+    next.settle();
+    assert!(!next.shows("Процессор") && next.app.on_top);
+    next.press("graphs");
+    assert!(next.shows("Процессор"));
+}
+
+/// За пустое место полосы окно таскают, а кнопки и вкладки остаются кнопками.
+#[test]
+fn caption_leaves_buttons_alone() {
+    let mut h = Harness::new(fake());
+    let caption = |h: &Harness| h.ctx.data(|d| d.get_temp::<title::Caption>(title::Caption::id())).unwrap();
+    let c = caption(&h);
+    let solid = |c: &title::Caption, at: Pos2| c.buttons.iter().any(|b| b.contains(at));
+    for id in ["close", "maximize", "minimize", "admin", "pin", "graphs", "columns"] {
+        let at = h.ctx.read_response(egui::Id::unique(id)).unwrap().rect.center();
+        assert!(c.bar.contains(at) && solid(&c, at), "{id}");
+    }
+    assert!(solid(&c, h.position("Автозагрузка")));
+    assert!(!solid(&c, Pos2::new(500.0, 20.0)) && !solid(&c, Pos2::new(12.0, 20.0)));
+    // Щелчок по полосе должен закрыть открытое меню.
+    h.press("columns");
+    assert!(solid(&caption(&h), Pos2::new(500.0, 20.0)));
+}
+
+#[test]
+fn columns_are_chosen_in_menu() {
+    let mut snapshot = fake();
+    snapshot.processes[1].publisher = "Acme".into();
+    snapshot.processes[1].gpu = Some(12.5);
+    snapshot.processes[1].status = sys::Status::Hung;
+    let mut h = Harness::new(snapshot);
+    assert!(h.shows("12.5%") && !h.shows("Acme") && !h.shows("Не отвечает"));
+
+    h.click_with("PID", PointerButton::Secondary);
+    h.click("Издатель");
+    // Меню остаётся открытым, даже если спрятать столбец, на котором его открыли.
+    h.click("PID");
+    h.click("Состояние");
+    h.click("Память в процентах");
+    h.click_at(Pos2::new(300.0, 640.0), PointerButton::Primary);
+    assert!(h.shows("Acme") && h.shows("Не отвечает"));
+    assert!(!h.texts.iter().any(|(t, _)| t == "PID"));
+    assert!(!h.shows("900020") && h.shows("1.2%") && !h.shows("100.0 МБ"), "{:?}", h.texts);
+    assert_eq!(h.app.wanted.load(Ordering::Relaxed), WANT_GPU | WANT_STATUS);
+
+    // Если спрятать столбец, по которому сортировали, порядок остаётся понятным.
+    h.press("columns");
+    h.click("ЦП");
+    assert_eq!((h.app.sort, h.app.descending), (SortBy::Name, false));
+    assert_eq!(h.order(), [900_010, 900_020, 900_030]);
+
+    let saved = h.app.prefs([900.0, 680.0]);
+    let mut next = Harness::new(fake());
+    next.app.use_prefs(&saved);
+    next.settle();
+    assert_eq!(next.app.prefs([900.0, 680.0]), saved);
+    assert!(next.shows("Издатель") && next.shows("Имя ▲"));
+}
+
+/// Все столбцы сразу не помещаются: таблица прокручивается вбок, имя не сжимается.
+#[test]
+fn many_columns_scroll_sideways() {
+    let mut h = Harness::new(fake());
+    h.app.columns = COLUMNS.iter().map(|c| c.0).collect();
+    h.settle();
+    let visible = |h: &Harness| h.texts.iter().any(|(t, at)| t == "Командная строка" && at.x < 900.0);
+    assert!(!visible(&h));
+    let delta = Vec2::new(-2000.0, 0.0);
+    h.frame(vec![
+        Event::PointerMoved(Pos2::new(400.0, 400.0)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..20 {
+        h.frame(vec![]);
+    }
+    assert!(visible(&h), "{:?}", h.texts);
 }
 
 #[test]

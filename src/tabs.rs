@@ -13,7 +13,7 @@ use crate::icons::IconId;
 use crate::locks::{Check, Holder, Report};
 use crate::names::Names;
 use crate::sys::ProcKey;
-use crate::{App, Confirm, admin, icon, kill_button};
+use crate::{App, Confirm, admin, icon, kill_button, title};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -29,29 +29,28 @@ pub const TABS: [(Tab, &str); 3] = [
 ];
 
 impl App {
-    pub fn tab_bar(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
+    /// Возвращает место, занятое вкладками.
+    pub fn tab_bar(&mut self, ui: &mut Ui) -> egui::Rect {
         // Фон выбранной вкладки рисуется под надписями и переезжает от одной к другой.
         let background = ui.painter().add(egui::Shape::Noop);
         let mut chosen = egui::Rect::NOTHING;
-        ui.horizontal(|ui| {
-            for (tab, title) in TABS {
-                let visuals = ui.visuals();
-                let color = match self.tab == tab {
-                    true => visuals.selection.stroke.color,
-                    false => visuals.text_color(),
-                };
-                let label = RichText::new(title).color(color);
-                let response = ui.add(egui::Button::new(label).frame_when_inactive(false));
-                if response.clicked() {
-                    self.open_tab(ui.ctx(), tab);
-                }
-                if self.tab == tab {
-                    chosen = response.rect;
-                }
+        let mut all = egui::Rect::NOTHING;
+        for (tab, title) in TABS {
+            let visuals = ui.visuals();
+            let color = match self.tab == tab {
+                true => visuals.selection.stroke.color,
+                false => visuals.text_color(),
+            };
+            let label = RichText::new(title).color(color);
+            let response = ui.add(egui::Button::new(label).frame_when_inactive(false));
+            if response.clicked() {
+                self.open_tab(ui.ctx(), tab);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.admin_button(ui));
-        });
+            if self.tab == tab {
+                chosen = response.rect;
+            }
+            all = all.union(response.rect);
+        }
         if self.moving {
             let ctx = ui.ctx();
             let side = |name, value| ctx.animate_value_with_time(Id::unique(name), value, 0.16);
@@ -60,19 +59,21 @@ impl App {
         }
         let fill = ui.visuals().selection.bg_fill;
         ui.painter().set(background, egui::Shape::rect_filled(chosen, 6.0, fill));
-        ui.add_space(2.0);
+        all
     }
 
-    fn admin_button(&self, ui: &mut Ui) {
-        if self.is_admin {
-            ui.label(RichText::new("Администратор").weak());
-            return;
-        }
+    pub fn admin_button(&self, ui: &mut Ui, rect: egui::Rect) {
         let waiting = self.restarting.load(Ordering::Relaxed);
-        let button = egui::Button::new("Перезапустить от имени администратора");
-        let hint = "Можно будет завершать больше системных процессов и отключать автозагрузку \
-                    для всех пользователей. Перетаскивание файлов в окно работать не будет.";
-        if ui.add_enabled(!waiting, button).on_hover_text(hint).clicked() {
+        let hint = match self.is_admin {
+            true => "Программа запущена от имени администратора",
+            false => {
+                "Перезапустить от имени администратора. Можно будет завершать больше системных \
+                 процессов и отключать автозагрузку для всех пользователей. Перетаскивание \
+                 файлов в окно работать не будет."
+            }
+        };
+        let response = title::admin_tool(ui, rect, hint, self.is_admin, waiting);
+        if response.clicked() && !self.is_admin && !waiting {
             self.restarting.store(true, Ordering::Relaxed);
             let window = self.hwnd.load(Ordering::Relaxed);
             let (errors, waiting) = (self.errors.0.clone(), Arc::clone(&self.restarting));
@@ -252,7 +253,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 again = ui.button("Проверить снова").clicked();
                 if report.holders.len() > 1 && ui.add(kill_button("Завершить все", true)).clicked() {
-                    kill = Some(report.holders.iter().map(|h| (h.key, title(&self.names, h))).collect());
+                    kill = Some(report.holders.iter().map(|h| (h.key, holder_title(&self.names, h))).collect());
                 }
             });
         });
@@ -288,7 +289,7 @@ impl App {
                             if !self.icons.is_requested(&id) {
                                 missing.push(id);
                             }
-                            let name = title(&self.names, holder);
+                            let name = holder_title(&self.names, holder);
                             let label = Label::new(&name).selectable(false).truncate();
                             let label = ui.add(label);
                             if name != holder.name {
@@ -304,7 +305,7 @@ impl App {
                         });
                         line.col(|ui| {
                             if ui.add(kill_button("Завершить", true)).clicked() {
-                                kill = Some(vec![(holder.key, title(&self.names, holder))]);
+                                kill = Some(vec![(holder.key, holder_title(&self.names, holder))]);
                             }
                         });
                     });
@@ -334,7 +335,7 @@ impl App {
     }
 }
 
-fn title(names: &Names, holder: &Holder) -> String {
+fn holder_title(names: &Names, holder: &Holder) -> String {
     names.get(holder.key).map_or_else(|| holder.name.clone(), |name| name.to_string())
 }
 

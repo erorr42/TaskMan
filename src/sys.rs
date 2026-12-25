@@ -1,6 +1,6 @@
 //! Работа с Windows: снимок процессов, завершение, приоритет.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -11,13 +11,17 @@ use crate::load::Load;
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessorPerformanceInformation,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount,
     GetExitCodeProcess, GetPriorityClass, GetProcessTimes, IsProcessCritical, OpenProcess, QueryFullProcessImageNameW,
     SetPriorityClass, TerminateProcess,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+};
+use windows_sys::core::BOOL;
 
 const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
@@ -38,13 +42,34 @@ pub const PRIORITIES: [(u32, &str); 5] = [
 ];
 
 /// PID Windows использует повторно, поэтому процесс определяет пара PID + время запуска.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ProcKey {
     pub pid: u32,
     pub created: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum Status {
+    #[default]
+    Running,
+    /// Все потоки заморожены: так Windows экономит ресурсы на свёрнутых приложениях Store.
+    Suspended,
+    /// Окно программы не отвечает.
+    Hung,
+}
+
+impl Status {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Running => "",
+            Self::Suspended => "Приостановлен",
+            Self::Hung => "Не отвечает",
+        }
+    }
+}
+
+/// Пустая строка в сведениях означает, что они ещё не прочитаны или недоступны.
+#[derive(Clone, Debug, Default)]
 pub struct Process {
     pub key: ProcKey,
     pub parent: u32,
@@ -58,6 +83,13 @@ pub struct Process {
     /// Чтение и запись, байт/с.
     pub io: f64,
     pub threads: u32,
+    pub handles: u32,
+    pub status: Status,
+    /// Загрузка видеокарты, 0..100; `None`, если Windows её не показывает.
+    pub gpu: Option<f32>,
+    pub publisher: Arc<str>,
+    pub user: Arc<str>,
+    pub command: Arc<str>,
 }
 
 #[derive(Clone, Default)]
@@ -114,6 +146,25 @@ struct RawProcess {
     write_bytes: i64,
     other_bytes: i64,
 }
+
+/// Раскладка SYSTEM_THREAD_INFORMATION. Потоки процесса лежат сразу за его записью.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawThread {
+    times: [i64; 3],
+    wait_time: u32,
+    start_address: usize,
+    process: usize,
+    thread: usize,
+    priority: i32,
+    base_priority: i32,
+    context_switches: u32,
+    state: u32,
+    wait_reason: u32,
+}
+
+const THREAD_WAITING: u32 = 5;
+const WAITS_SUSPENDED: u32 = 5;
 
 /// Раскладка SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION. Время в единицах по 100 нс.
 #[repr(C)]
@@ -221,6 +272,13 @@ impl Collector {
                     memory: raw.working_set_private.max(0) as u64,
                     io,
                     threads: raw.number_of_threads,
+                    handles: raw.handle_count,
+                    status: if self.is_suspended(offset, raw.number_of_threads, filled) {
+                        Status::Suspended
+                    } else {
+                        Status::Running
+                    },
+                    ..Default::default()
                 });
             }
 
@@ -240,6 +298,23 @@ impl Collector {
             mem_total,
             has_rates: elapsed.is_some(),
             load: Load::default(),
+        })
+    }
+
+    /// Заморожены ли все потоки процесса, запись о котором начинается с `offset`.
+    fn is_suspended(&self, offset: usize, threads: u32, filled: usize) -> bool {
+        let start = offset + size_of::<RawProcess>();
+        let count = threads as usize;
+        if count == 0 || start + count * size_of::<RawThread>() > filled {
+            return false;
+        }
+        (0..count).all(|i| {
+            // SAFETY: все записи лежат в заполненной части буфера, это проверено выше.
+            let thread = unsafe {
+                let base = self.buffer.as_ptr().cast::<u8>().add(start);
+                base.cast::<RawThread>().add(i).read_unaligned()
+            };
+            thread.state == THREAD_WAITING && thread.wait_reason == WAITS_SUSPENDED
         })
     }
 
@@ -290,6 +365,25 @@ impl Collector {
         }
         Err("Список процессов растёт быстрее, чем читается".into())
     }
+}
+
+/// Процессы, чьё видимое окно перестало отвечать.
+pub fn hung_processes() -> HashSet<u32> {
+    unsafe extern "system" fn check(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: функция вызывается только из EnumWindows ниже, пока множество живо.
+        unsafe {
+            if IsWindowVisible(window) != 0 && IsHungAppWindow(window) != 0 {
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, &mut pid);
+                (*(found as *mut HashSet<u32>)).insert(pid);
+            }
+        }
+        1
+    }
+    let mut found = HashSet::new();
+    // SAFETY: указатель на множество действителен до конца перебора.
+    unsafe { EnumWindows(Some(check), (&raw mut found) as LPARAM) };
+    found
 }
 
 fn busy(before: &RawCore, after: &RawCore) -> f32 {
@@ -470,6 +564,8 @@ mod tests {
             _ => [0x3C, 0x44, 0xA0, 0xB8],
         };
         assert_eq!(layout, expected);
+        let thread = [std::mem::offset_of!(RawThread, state), size_of::<RawThread>()];
+        assert_eq!(thread, if size_of::<usize>() == 8 { [0x44, 0x50] } else { [0x34, 0x40] });
     }
 
     #[test]
@@ -518,6 +614,22 @@ mod tests {
         // Среднее по потокам — это общая загрузка; счётчики Windows обновляются не одновременно.
         let average = snapshot.cores.iter().sum::<f32>() / snapshot.cores.len() as f32;
         assert!((average - snapshot.cpu).abs() < 15.0, "{average} и {}", snapshot.cpu);
+    }
+
+    #[test]
+    fn notices_suspended_process() {
+        // Процесс создаётся остановленным и ни разу не запускается.
+        const CREATE_SUSPENDED: u32 = 4;
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new("ping").creation_flags(CREATE_SUSPENDED).spawn().unwrap();
+        let snapshot = Collector::new().sample().unwrap();
+        let status = find(&snapshot, child.id()).unwrap().status;
+        let me = find(&snapshot, std::process::id()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((status, me.status), (Status::Suspended, Status::Running));
+        assert!(me.handles > 0);
+        assert!(!hung_processes().contains(&std::process::id()));
     }
 
     #[test]

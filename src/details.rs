@@ -2,6 +2,7 @@
 
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -195,6 +196,16 @@ fn collect(key: ProcKey) -> Info {
         user: token.as_ref().and_then(Token::user),
         admin: token.as_ref().and_then(Token::is_admin),
     }
+}
+
+/// Пользователь и параметры запуска для столбцов списка.
+pub fn launch(key: ProcKey) -> Option<(Arc<str>, Arc<str>)> {
+    let handle = Handle::open(key, 0).ok()?;
+    let user = Token::open(&handle).and_then(|t| t.user()).unwrap_or_default();
+    let command = command_line(&handle).unwrap_or_default();
+    // Перевод строки сломал бы строку таблицы.
+    let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some((user.into(), command.into()))
 }
 
 fn command_line(handle: &Handle) -> Option<String> {
