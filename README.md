@@ -94,6 +94,18 @@ powershell -ExecutionPolicy Bypass -File release.ps1
 Файл `assets/app.res` уже собран. Если изменить значок, `app.rc` или `app.manifest`, пересоберите его
 командой `rc /fo app.res app.rc` в папке `assets`.
 
+## Подпись программы (Code signing policy)
+
+Сейчас выпуски не подписаны. Мы готовим заявку на бесплатную подпись для открытых проектов.
+Если её одобрят, подпись будут предоставлять [SignPath.io](https://about.signpath.io) и
+[SignPath Foundation](https://signpath.org), и здесь появится запись:
+“Free code signing provided by SignPath.io, certificate by SignPath Foundation”.
+
+- **Что подписывается:** только программы, которые [GitHub Actions](https://github.com/erorr42/TaskMan/actions) собрал из кода этого репозитория.
+- **Кто меняет и проверяет код:** [erorr42](https://github.com/erorr42). Чужие изменения попадают в код только после проверки.
+- **Кто разрешает подпись каждого выпуска:** [erorr42](https://github.com/erorr42).
+- **Личные данные:** программа не передаёт никаких сведений другим компьютерам в сети, если об этом прямо не попросил тот, кто её установил или использует.
+
 ## Лицензия
 
 [MIT](LICENSE). Лицензии использованных библиотек и шрифтов собраны в [THIRD-PARTY.txt](THIRD-PARTY.txt).

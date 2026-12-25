@@ -67,6 +67,18 @@ You need a recent stable Rust and the C++ tools from Visual Studio Build Tools.
 cargo build --release
 ```
 
+## Code signing policy
+
+Releases are not signed yet. We are preparing an application for free code signing for open source
+projects. If it is approved, signing will be provided by [SignPath.io](https://about.signpath.io) and
+[SignPath Foundation](https://signpath.org), and this section will say:
+“Free code signing provided by SignPath.io, certificate by SignPath Foundation”.
+
+- **What gets signed:** only programs built by [GitHub Actions](https://github.com/erorr42/TaskMan/actions) from the code in this repository.
+- **Committers and reviewers:** [erorr42](https://github.com/erorr42). Changes from other people are reviewed before they are accepted.
+- **Approvers:** [erorr42](https://github.com/erorr42) approves the signing of every release.
+- **Privacy policy:** this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
 ## License
 
 [MIT](LICENSE). Licenses of the libraries and fonts used are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
