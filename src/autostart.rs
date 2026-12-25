@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::core::GUID;
 
+use crate::lang::{Text, say, tr};
 use crate::{shortcut, store, sys, tasks};
 
 const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved";
@@ -28,9 +29,9 @@ const APPROVED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\
 /// Иначе 32-битной программе Windows показала бы другую часть реестра.
 const VIEW: u32 = KEY_WOW64_64KEY;
 
-pub const ONLY_YOU: &str = "только вы";
-pub const EVERYONE: &str = "все пользователи";
-pub const NEED_ADMIN: &str = "запустите диспетчер от имени администратора";
+pub const ONLY_YOU: Text = Text("только вы", "only you");
+pub const EVERYONE: Text = Text("все пользователи", "all users");
+pub const NEED_ADMIN: Text = Text("запустите диспетчер от имени администратора", "run this program as administrator");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Root {
@@ -39,7 +40,7 @@ pub enum Root {
 }
 
 impl Root {
-    fn who(self) -> &'static str {
+    fn who(self) -> Text {
         match self {
             Self::User => ONLY_YOU,
             Self::Machine => EVERYONE,
@@ -61,9 +62,9 @@ pub struct Entry {
     /// Файл программы, если его удалось определить.
     pub file: Option<PathBuf>,
     pub enabled: bool,
-    pub who: &'static str,
+    pub who: Text,
     /// Откуда запись, для показа.
-    pub place: &'static str,
+    pub place: Text,
     pub source: Source,
 }
 
@@ -129,9 +130,9 @@ impl Loader {
 }
 
 fn toggle(entry: &Entry, enabled: bool) -> (bool, String) {
-    let state = if enabled { "включена" } else { "отключена" };
+    let state = if enabled { tr("включена", "on") } else { tr("отключена", "off") };
     match set_enabled(entry, enabled) {
-        Ok(()) => (true, format!("{}: автозагрузка {state}", entry.name)),
+        Ok(()) => (true, say!("{}: автозагрузка {state}", "{}: startup is {state}", entry.name)),
         Err(error) => (false, format!("{}: {error}", entry.name)),
     }
 }
@@ -185,9 +186,9 @@ fn from_registry(root: Root, run: &str, approved_key: &str) -> Vec<Entry> {
             file: program(&command),
             enabled: is_enabled(root, approved_key, &name),
             who: root.who(),
-            place: "реестр",
+            place: Text("реестр", "Registry"),
             source: Source::Approved { root, key: approved_key.to_owned(), name: name.clone() },
-            name: if name.is_empty() { "(без имени)".into() } else { name },
+            name: if name.is_empty() { tr("(без имени)", "(no name)").into() } else { name },
             command,
         })
         .collect()
@@ -208,7 +209,7 @@ fn from_folder(root: Root, folder: &Path, approved_key: &str) -> Vec<Entry> {
                 file: Some(target),
                 enabled: is_enabled(root, approved_key, &file_name),
                 who: root.who(),
-                place: "папка",
+                place: Text("папка", "Folder"),
                 source: Source::Approved { root, key: approved_key.to_owned(), name: file_name },
             }
         })
@@ -280,7 +281,7 @@ pub fn wide(text: &str) -> Vec<u16> {
 fn check(code: u32) -> Result<(), String> {
     match code {
         ERROR_SUCCESS => Ok(()),
-        ERROR_ACCESS_DENIED => Err(NEED_ADMIN.into()),
+        ERROR_ACCESS_DENIED => Err(NEED_ADMIN.get().into()),
         _ => Err(sys::describe(code)),
     }
 }

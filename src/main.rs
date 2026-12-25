@@ -6,6 +6,8 @@ mod details;
 mod feed;
 mod graphs;
 mod icons;
+mod journal;
+mod lang;
 mod load;
 mod locks;
 mod model;
@@ -23,9 +25,9 @@ mod title;
 mod tray;
 mod window;
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -40,36 +42,38 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use feed::{Input, Output, feed};
 use graphs::{Graphs, speed};
+use journal::{History, Journal};
+use lang::{Text, say, tr};
 use icons::{IconId, Icons};
 use load::Meter;
 use model::{Mode, Rows, SortBy, View};
 use motion::{Motion, fade};
 use names::Names;
 use prefs::Prefs;
-use sys::{Collector, ProcKey, Process, Snapshot};
+use sys::{Collector, ProcKey, Process, Snapshot, Status};
 use tabs::Tab;
 use tray::Tray;
 
 const INTERVAL: Duration = Duration::from_secs(1);
 const ACCENT: Color32 = Color32::from_rgb(56, 142, 222);
 const HEAT_COLOR: Color32 = Color32::from_rgb(240, 130, 20);
-const OPEN_LOCATION: &str = "Открыть расположение файла";
+const OPEN_LOCATION: Text = Text("Открыть расположение файла", "Open file location");
 const KILL_COLOR: Color32 = Color32::from_rgb(190, 50, 50);
 
-const COLUMNS: [(SortBy, &str); 13] = [
-    (SortBy::Name, "Имя"),
-    (SortBy::Status, "Состояние"),
-    (SortBy::Publisher, "Издатель"),
-    (SortBy::File, "Имя файла"),
-    (SortBy::Pid, "PID"),
-    (SortBy::User, "Пользователь"),
-    (SortBy::Cpu, "ЦП"),
-    (SortBy::Memory, "Память"),
-    (SortBy::Io, "Чтение/запись"),
-    (SortBy::Gpu, "GPU"),
-    (SortBy::Threads, "Потоки"),
-    (SortBy::Handles, "Дескрипторы"),
-    (SortBy::Command, "Командная строка"),
+const COLUMNS: [(SortBy, Text); 13] = [
+    (SortBy::Name, Text("Имя", "Name")),
+    (SortBy::Status, Text("Состояние", "Status")),
+    (SortBy::Publisher, Text("Издатель", "Publisher")),
+    (SortBy::File, Text("Имя файла", "File name")),
+    (SortBy::Pid, Text("PID", "PID")),
+    (SortBy::User, Text("Пользователь", "User")),
+    (SortBy::Cpu, Text("ЦП", "CPU")),
+    (SortBy::Memory, Text("Память", "Memory")),
+    (SortBy::Io, Text("Чтение/запись", "Read/write")),
+    (SortBy::Gpu, Text("GPU", "GPU")),
+    (SortBy::Threads, Text("Потоки", "Threads")),
+    (SortBy::Handles, Text("Дескрипторы", "Handles")),
+    (SortBy::Command, Text("Командная строка", "Command line")),
 ];
 /// Уже этого столбец с именем не бывает: дальше таблица прокручивается вбок.
 const MIN_NAME: f32 = 160.0;
@@ -101,9 +105,12 @@ fn is_text(column: SortBy) -> bool {
     matches!(column, Name | Status | Publisher | File | User | Command)
 }
 
-/// Что фоновому потоку собирать дополнительно, пока показан нужный столбец.
-const WANT_GPU: u8 = 1;
-const WANT_STATUS: u8 = 2;
+fn window_title(is_admin: bool) -> &'static str {
+    match is_admin {
+        true => tr("Диспетчер процессов (администратор)", "Process Manager (administrator)"),
+        false => tr("Диспетчер процессов", "Process Manager"),
+    }
+}
 
 fn main() -> Result<(), winit::error::EventLoopError> {
     admin::wait_for_previous(std::env::args());
@@ -115,16 +122,18 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     let hwnd = Arc::new(AtomicIsize::new(0));
     let tray = Arc::new(OnceLock::new());
     // Сбор данных стартует раньше окна, чтобы список был готов к первому кадру.
-    let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
+    // Язык нужен уже ему, поэтому настройки читаются ещё раньше.
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load).unwrap_or_default();
+    lang::set_english(saved.english);
+    let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
     app.use_prefs(&saved);
     app.is_admin = is_admin;
     use_windows_font(&ctx);
     use_style(&ctx, app.animate);
     let (size, maximized) = window::run(
         window::Settings {
-            title: if is_admin { "Диспетчер процессов (администратор)" } else { "Диспетчер процессов" },
+            title: window_title(is_admin),
             size: saved.size,
             maximized: saved.maximized,
             on_top: saved.on_top,
@@ -191,7 +200,7 @@ fn collect(
     ctx: egui::Context,
     hwnd: Arc<AtomicIsize>,
     tray: Arc<OnceLock<Tray>>,
-    wanted: Arc<AtomicU8>,
+    shared: Shared,
     out: Output,
     wake: Receiver<()>,
 ) {
@@ -214,18 +223,19 @@ fn collect(
         let load = meter.read();
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
-            let wanted = wanted.load(Ordering::Relaxed);
-            if wanted & WANT_GPU != 0 {
-                meter.gpu_by_process(&mut snapshot.processes);
-            } else {
-                meter.forget_processes();
-            }
-            if wanted & WANT_STATUS != 0 {
+            meter.gpu_by_process(&mut snapshot.processes);
+            if shared.want_hung.load(Ordering::Relaxed) {
                 let hung = sys::hung_processes();
                 for p in snapshot.processes.iter_mut().filter(|p| hung.contains(&p.key.pid)) {
-                    p.status = sys::Status::Hung;
+                    // Замороженный процесс тоже не отвечает, но причина известна точнее.
+                    if p.status == Status::Running {
+                        p.status = Status::Hung;
+                    }
                 }
             }
+            let mut journal = shared.journal.lock().unwrap_or_else(PoisonError::into_inner);
+            journal.learn_paths(&snapshot.processes, sys::image_path);
+            journal.add(snapshot, journal::minute_now());
         }
         let window = hwnd.load(Ordering::Relaxed);
         if window != 0
@@ -249,6 +259,14 @@ fn collect(
     }
 }
 
+/// Общее у окна и фонового потока.
+#[derive(Clone, Default)]
+struct Shared {
+    /// Показан столбец «Состояние»: нужно искать зависшие окна.
+    want_hung: Arc<AtomicBool>,
+    journal: Arc<Mutex<Journal>>,
+}
+
 struct Confirm {
     title: String,
     targets: Vec<(ProcKey, String)>,
@@ -259,10 +277,16 @@ enum Action {
     KillTree(ProcKey),
     KillGroup(String, Vec<ProcKey>),
     OpenLocation(ProcKey),
+    /// Открыть папку и выделить в ней этот файл.
+    ShowFile(String),
+    /// Перейти к списку процессов и найти там программу.
+    FindProgram(String),
     Details(ProcKey),
     Priority(ProcKey, u32, &'static str),
     Toggle(ProcKey),
     ToggleGroup(Arc<str>),
+    /// `true` — остановить, `false` — пустить дальше.
+    Freeze(String, Vec<ProcKey>, bool),
     Select(ProcKey),
 }
 
@@ -271,8 +295,10 @@ struct App {
     /// Первый кадр ждёт первый снимок, чтобы окно открылось сразу со списком.
     await_first: bool,
     wake: Sender<()>,
-    /// Биты `WANT_…`.
-    wanted: Arc<AtomicU8>,
+    shared: Shared,
+    history: History,
+    /// Понятные названия по имени файла: в истории есть и уже закрытые программы.
+    titles: HashMap<Arc<str>, Arc<str>>,
     columns: Vec<SortBy>,
     memory_percent: bool,
     show_graphs: bool,
@@ -325,11 +351,11 @@ impl App {
         let icons = Icons::start(ctx.clone());
         let names = Names::start(ctx.clone());
         let window = Arc::clone(&hwnd);
-        let wanted: Arc<AtomicU8> = Arc::default();
-        let collected = Arc::clone(&wanted);
+        let shared = Shared::default();
+        let collected = shared.clone();
         std::thread::spawn(move || collect(ctx, window, tray, collected, out, wake_rx));
         Self {
-            wanted,
+            shared,
             await_first: true,
             animate: windows_animates(),
             icons,
@@ -344,7 +370,9 @@ impl App {
             samples,
             await_first: false,
             wake,
-            wanted: Arc::default(),
+            shared: Shared::default(),
+            history: History::default(),
+            titles: HashMap::new(),
             columns: Prefs::default().columns,
             memory_percent: false,
             show_graphs: true,
@@ -394,13 +422,14 @@ impl App {
         self.memory_percent = prefs.memory_percent;
         self.columns.clone_from(&prefs.columns);
         self.mark_wanted();
+        lang::set_english(prefs.english);
         self.dirty = true;
     }
 
-    fn mark_wanted(&self) -> u8 {
-        let bit = |column, bit| if self.columns.contains(&column) { bit } else { 0 };
-        let wanted = bit(SortBy::Gpu, WANT_GPU) | bit(SortBy::Status, WANT_STATUS);
-        self.wanted.swap(wanted, Ordering::Relaxed)
+    /// Возвращает, нужно ли было это раньше.
+    fn mark_wanted(&self) -> bool {
+        let wanted = self.columns.contains(&SortBy::Status);
+        self.shared.want_hung.swap(wanted, Ordering::Relaxed)
     }
 
     fn shows_launches(&self) -> bool {
@@ -409,8 +438,7 @@ impl App {
 
     /// Набор столбцов изменился: данные для новых нужны сразу, а не через секунду.
     fn want_columns(&mut self) {
-        let before = self.mark_wanted();
-        if self.wanted.load(Ordering::Relaxed) & !before != 0 {
+        if !self.mark_wanted() && self.columns.contains(&SortBy::Status) {
             let _ = self.wake.send(());
         }
         self.names.update(&self.snapshot.processes, self.shows_launches());
@@ -428,6 +456,7 @@ impl App {
             on_top: self.on_top,
             memory_percent: self.memory_percent,
             columns: self.columns.clone(),
+            english: lang::is_english(),
         }
     }
 
@@ -451,6 +480,7 @@ impl App {
                     self.names.update(&snapshot.processes, launches);
                     self.names.apply(&mut snapshot.processes);
                     self.snapshot = snapshot;
+                    self.learn_titles();
                     self.dirty = true;
                 }
                 Err(error) => self.message = Some((false, error)),
@@ -460,6 +490,7 @@ impl App {
         self.icons.receive();
         if self.names.receive() {
             self.names.apply(&mut self.snapshot.processes);
+            self.learn_titles();
             self.dirty = true;
         }
         if let Ok(error) = self.errors.1.try_recv() {
@@ -487,13 +518,21 @@ impl App {
         }
     }
 
+    fn learn_titles(&mut self) {
+        for p in self.snapshot.processes.iter().filter(|p| p.title != p.name) {
+            if !self.titles.contains_key(&p.name) {
+                self.titles.insert(Arc::clone(&p.name), Arc::clone(&p.title));
+            }
+        }
+    }
+
     fn find(&self, key: ProcKey) -> Option<&Process> {
         self.snapshot.processes.iter().find(|p| p.key == key)
     }
 
     /// Понятное название процесса для сообщений.
     fn title_of(&self, key: ProcKey) -> String {
-        self.find(key).map_or_else(|| "Процесс".into(), |p| p.title.to_string())
+        self.find(key).map_or_else(|| tr("Процесс", "Process").into(), |p| p.title.to_string())
     }
 
     fn apply(&mut self, action: Action) {
@@ -530,7 +569,7 @@ impl App {
                 let file = file.map_or_else(String::new, |p| format!("{}, ", p.name));
                 let name = self.title_of(key);
                 self.confirm = Some(Confirm {
-                    title: format!("Завершить {name} ({file}PID {})?", key.pid),
+                    title: say!("Завершить {name} ({file}PID {})?", "End {name} ({file}PID {})?", key.pid),
                     targets: vec![(key, name)],
                 });
             }
@@ -541,8 +580,9 @@ impl App {
                     .map(|i| (list[i].key, list[i].title.to_string()))
                     .collect();
                 self.confirm = Some(Confirm {
-                    title: format!(
+                    title: say!(
                         "Завершить {} и все дочерние процессы? Всего: {}",
+                        "End {} and all its child processes? Total: {}",
                         self.title_of(key),
                         targets.len()
                     ),
@@ -551,37 +591,103 @@ impl App {
             }
             Action::KillGroup(name, keys) => {
                 self.confirm = Some(Confirm {
-                    title: format!("Завершить все процессы {name}? Всего: {}", keys.len()),
+                    title: say!("Завершить все процессы {name}? Всего: {}", "End all {name} processes? Total: {}", keys.len()),
                     targets: keys.into_iter().map(|key| (key, name.clone())).collect(),
                 });
             }
+            Action::Freeze(name, keys, freeze) => self.freeze(&name, &keys, freeze),
             Action::Details(key) => {
                 self.apply(Action::Select(key));
                 self.show_details = Some(key);
             }
             Action::OpenLocation(key) => match sys::image_path(key) {
-                Some(path) => {
-                    let errors = self.errors.0.clone();
-                    // Проводник может открываться долго, окно ждать его не должно.
-                    std::thread::spawn(move || {
-                        if let Err(error) = shell::show_in_folder(&path) {
-                            let _ = errors.send(error);
-                        }
-                    });
-                }
+                Some(path) => self.apply(Action::ShowFile(path)),
                 None => {
-                    let text = "не удалось узнать, где лежит файл: процесс защищён Windows";
+                    let text = tr("не удалось узнать, где лежит файл: процесс защищён Windows", "could not find the file: the process is protected by Windows");
                     self.message = Some((false, format!("{}: {text}", self.title_of(key))));
                 }
             },
+            Action::ShowFile(path) => {
+                let errors = self.errors.0.clone();
+                // Проводник может открываться долго, окно ждать его не должно.
+                std::thread::spawn(move || {
+                    if let Err(error) = shell::show_in_folder(&path) {
+                        let _ = errors.send(error);
+                    }
+                });
+            }
+            Action::FindProgram(name) => {
+                self.tab = Tab::Processes;
+                self.tab_since = self.now;
+                self.message = None;
+                self.search = name;
+                self.dirty = true;
+            }
             Action::Priority(key, class, label) => {
                 let name = self.title_of(key);
                 self.message = Some(match sys::set_priority(key, class) {
-                    Ok(()) => (true, format!("{name}: приоритет «{label}»")),
+                    Ok(()) => (true, say!("{name}: приоритет «{label}»", "{name}: priority set to {label}")),
                     Err(e) => (false, format!("{name}: {e}")),
                 });
             }
         }
+    }
+
+    fn freeze(&mut self, name: &str, keys: &[ProcKey], freeze: bool) {
+        let mut done = Vec::new();
+        let mut errors = Vec::new();
+        for &key in keys {
+            match sys::set_frozen(key, freeze) {
+                Ok(()) => done.push(key),
+                Err(error) if error == sys::ALREADY_GONE.get() => {}
+                Err(error) => errors.push(error),
+            }
+        }
+        if !freeze {
+            let left = sys::still_frozen(&done);
+            done.retain(|key| !left.contains(key));
+            let text = tr(
+                "остановлен самой Windows или другой программой, отсюда его не разбудить",
+                "suspended by Windows itself or another program, it cannot be resumed from here",
+            );
+            errors.extend(left.iter().map(|_| text.to_owned()));
+        }
+        // Новое состояние видно сразу, не дожидаясь следующего замера.
+        let status = if freeze { Status::Suspended } else { Status::Running };
+        for p in self.snapshot.processes.iter_mut().filter(|p| done.contains(&p.key)) {
+            p.status = status;
+        }
+        if freeze && !done.is_empty() && !self.columns.contains(&SortBy::Status) {
+            // Иначе о замороженной программе легко забыть.
+            self.columns.push(SortBy::Status);
+            let order = |c: &SortBy| COLUMNS.iter().position(|(by, _)| by == c);
+            self.columns.sort_by_key(order);
+            self.want_columns();
+        }
+        self.message = Some(match errors.first() {
+            Some(error) if done.is_empty() => (false, format!("{name}: {error}")),
+            Some(error) => {
+                let (ok, total) = (done.len(), done.len() + errors.len());
+                (false, say!("{name}: получилось {ok} из {total}. {error}", "{name}: {ok} of {total} done. {error}"))
+            }
+            None if done.is_empty() => (false, format!("{name}: {}", sys::ALREADY_GONE.get())),
+            None if freeze => (true, say!(
+                "Заморожено: {name}. Разморозить можно правой кнопкой мыши.",
+                "Frozen: {name}. Right-click it to unfreeze."
+            )),
+            None => (true, say!("Разморожено: {name}", "Unfrozen: {name}")),
+        });
+        self.dirty = true;
+        let _ = self.wake.send(());
+    }
+
+    fn set_language(&mut self, ctx: &egui::Context, english: bool) {
+        lang::set_english(english);
+        self.message = None;
+        self.dirty = true;
+        let title = window_title(self.is_admin).to_owned();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        ctx.request_repaint();
     }
 
     fn kill(&mut self, targets: Vec<(ProcKey, String)>) {
@@ -590,15 +696,15 @@ impl App {
             .into_iter()
             .filter_map(|(key, name)| {
                 // Дочерний процесс мог закрыться сам вслед за главным: цель достигнута.
-                let error = sys::terminate(key).err().filter(|e| e != sys::ALREADY_GONE)?;
+                let error = sys::terminate(key).err().filter(|e| e != sys::ALREADY_GONE.get())?;
                 Some(format!("{name} ({}): {error}", key.pid))
             })
             .collect();
         self.message = Some(if let Some(first) = errors.first() {
             let done = total - errors.len();
-            (false, format!("Завершено {done} из {total}. {first}"))
+            (false, say!("Завершено {done} из {total}. {first}", "Ended {done} of {total}. {first}"))
         } else {
-            (true, format!("Завершено процессов: {total}"))
+            (true, say!("Завершено процессов: {total}", "Processes ended: {total}"))
         });
         let _ = self.wake.send(());
     }
@@ -612,18 +718,18 @@ impl App {
         ui.horizontal(|ui| {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Поиск по имени или PID (Ctrl+F)")
+                    .hint_text(tr("Поиск по имени или PID (Ctrl+F)", "Search by name or PID (Ctrl+F)"))
                     .desired_width(280.0),
             );
             if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
                 search.request_focus();
             }
             self.dirty |= search.changed();
-            if !self.search.is_empty() && ui.button("Очистить").clicked() {
+            if !self.search.is_empty() && ui.button(tr("Очистить", "Clear")).clicked() {
                 self.search.clear();
                 self.dirty = true;
             }
-            for (mode, label) in [(Mode::Groups, "Группы"), (Mode::Tree, "Дерево")] {
+            for (mode, label) in [(Mode::Groups, tr("Группы", "Groups")), (Mode::Tree, tr("Дерево", "Tree"))] {
                 let mut on = self.mode == mode;
                 if ui.checkbox(&mut on, label).changed() {
                     self.mode = if on { mode } else { Mode::List };
@@ -631,7 +737,7 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = kill_button("Завершить процесс", self.selected.is_some());
+                let button = kill_button(tr("Завершить процесс", "End process"), self.selected.is_some());
                 if ui.add_enabled(self.selected.is_some(), button).clicked()
                     && let Some(key) = self.selected
                 {
@@ -644,17 +750,30 @@ impl App {
 
     fn footer(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(format!("Процессов: {}", self.snapshot.processes.len()));
+            ui.label(say!("Процессов: {}", "Processes: {}", self.snapshot.processes.len()));
             if self.rows.matched != self.snapshot.processes.len() {
-                ui.label(format!("найдено: {}", self.rows.matched));
+                ui.label(say!("найдено: {}", "found: {}", self.rows.matched));
             }
             ui.separator();
-            if let Some((ok, text)) = &self.message {
-                let color = if *ok { ui.visuals().text_color() } else { ui.visuals().error_fg_color };
-                ui.add(Label::new(RichText::new(text).color(color)).truncate());
-            } else if let Some(path) = &self.path {
-                ui.add(Label::new(path).truncate());
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // На кнопке тот язык, который она включит, и на нём же.
+                let other = tr("English", "Русский");
+                if ui.add(egui::Button::new(other).small().frame_when_inactive(false)).clicked() {
+                    self.set_language(ui.ctx(), !lang::is_english());
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if let Some((ok, text)) = &self.message {
+                        let visuals = ui.visuals();
+                        let color = if *ok { visuals.text_color() } else { visuals.error_fg_color };
+                        ui.add(Label::new(RichText::new(text).color(color)).truncate());
+                    } else if let Some(path) = match self.tab {
+                        Tab::History => &self.history.path,
+                        _ => &self.path,
+                    } {
+                        ui.add(Label::new(path).truncate());
+                    }
+                });
+            });
         });
     }
 
@@ -696,6 +815,7 @@ impl App {
         table
             .header(24.0, |mut header| {
                 for (by, title) in COLUMNS.into_iter().filter(|(c, _)| columns.contains(c)) {
+                    let title = title.get();
                     let (_, cell) = header.col(|ui| {
                         let layout = if is_text(by) {
                             Layout::left_to_right(Align::Center)
@@ -794,7 +914,7 @@ impl App {
                                     let memory = p.memory as f32;
                                     let shown = match memory_percent {
                                         true => format!("{:.1}%", memory / mem_total * 100.0),
-                                        false => format!("{:.1} МБ", memory / 1048576.0),
+                                        false => say!("{:.1} МБ", "{:.1} MB", memory / 1048576.0),
                                     };
                                     number(ui, shown, true);
                                 }
@@ -818,13 +938,27 @@ impl App {
                             action.get_or_insert_with(toggle);
                         }
                         response.context_menu(|ui| {
-                            let label = format!("Завершить все процессы ({})", group.members.len());
+                            let label = say!("Завершить все процессы ({})", "End all processes ({})", group.members.len());
                             if ui.button(label).clicked() {
                                 let keys = group.members.iter().map(|&i| processes[i].key);
                                 action = Some(Action::KillGroup(p.title.to_string(), keys.collect()));
                                 ui.close();
                             }
-                            if ui.button(OPEN_LOCATION).clicked() {
+                            // Уже замороженные второй раз останавливать нельзя: их пришлось бы
+                            // и будить дважды.
+                            let frozen = p.status == Status::Suspended;
+                            let label = match frozen {
+                                true => tr("Разморозить все", "Unfreeze all"),
+                                false => tr("Заморозить все", "Freeze all"),
+                            };
+                            if ui.button(label).clicked() {
+                                let members = group.members.iter().map(|&i| &processes[i]);
+                                let fit = members.filter(|p| (p.status == Status::Suspended) == frozen);
+                                let keys = fit.map(|p| p.key).collect();
+                                action = Some(Action::Freeze(p.title.to_string(), keys, !frozen));
+                                ui.close();
+                            }
+                            if ui.button(OPEN_LOCATION.get()).clicked() {
                                 action = Some(Action::OpenLocation(p.key));
                                 ui.close();
                             }
@@ -837,27 +971,38 @@ impl App {
                         action.get_or_insert(Action::Select(p.key));
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Подробности").clicked() {
+                        if ui.button(tr("Подробности", "Details")).clicked() {
                             action = Some(Action::Details(p.key));
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Завершить процесс").clicked() {
+                        if ui.button(tr("Завершить процесс", "End process")).clicked() {
                             action = Some(Action::Kill(p.key));
                             ui.close();
                         }
-                        if ui.button("Завершить с дочерними").clicked() {
+                        if ui.button(tr("Завершить с дочерними", "End with child processes")).clicked() {
                             action = Some(Action::KillTree(p.key));
                             ui.close();
                         }
-                        if ui.button(OPEN_LOCATION).clicked() {
+                        let frozen = p.status == Status::Suspended;
+                        let label = match frozen {
+                            true => tr("Разморозить", "Unfreeze"),
+                            false => tr("Заморозить", "Freeze"),
+                        };
+                        if ui.button(label).clicked() {
+                            let name = p.title.to_string();
+                            action = Some(Action::Freeze(name, vec![p.key], !frozen));
+                            ui.close();
+                        }
+                        if ui.button(OPEN_LOCATION.get()).clicked() {
                             action = Some(Action::OpenLocation(p.key));
                             ui.close();
                         }
                         ui.separator();
-                        ui.menu_button("Приоритет", |ui| {
+                        ui.menu_button(tr("Приоритет", "Priority"), |ui| {
                             let current = sys::priority(p.key);
                             for (class, label) in sys::PRIORITIES {
+                                let label = label.get();
                                 if ui.radio(current == Some(class), label).clicked() {
                                     action = Some(Action::Priority(p.key, class, label));
                                     ui.close();
@@ -913,7 +1058,7 @@ impl App {
             ui.set_width(420.0);
             ui.label(RichText::new(&confirm.title).size(16.0).strong());
             ui.add_space(6.0);
-            ui.label("Несохранённые данные будут потеряны.");
+            ui.label(tr("Несохранённые данные будут потеряны.", "Unsaved data will be lost."));
             if confirm.targets.len() > 1 {
                 egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                     for (key, name) in &confirm.targets {
@@ -923,10 +1068,10 @@ impl App {
             }
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Отмена").clicked() {
+                if ui.button(tr("Отмена", "Cancel")).clicked() {
                     decision = Some(false);
                 }
-                if ui.add(kill_button("Завершить", true)).clicked() {
+                if ui.add(kill_button(tr("Завершить", "End"), true)).clicked() {
                     decision = Some(true);
                 }
             });
@@ -997,6 +1142,7 @@ impl App {
                 Tab::Processes => self.table(ui),
                 Tab::Autostart => self.autostart_tab(ui),
                 Tab::Locks => self.locks_tab(ui),
+                Tab::History => self.history_tab(ui),
             }
         });
         if let Some(key) = self.show_details.take() {
@@ -1023,7 +1169,7 @@ fn drop_hint(ctx: &egui::Context) {
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        "Отпустите, и я покажу, какой процесс держит файл",
+        tr("Отпустите, и я покажу, какой процесс держит файл", "Drop it to see which process is using the file"),
         FontId::proportional(20.0),
         visuals.strong_text_color(),
     );

@@ -17,6 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
+use crate::lang::tr;
 use crate::shortcut;
 use crate::sys::{Collector, ProcKey};
 
@@ -77,7 +78,7 @@ fn send(done: &Sender<Result<Report, String>>, report: Result<Report, String>) {
 fn find(path: &Path) -> Result<Report, String> {
     if let Err(error) = path.symlink_metadata() {
         return Err(match error.kind() {
-            std::io::ErrorKind::NotFound => "файл или папка уже не существует".into(),
+            std::io::ErrorKind::NotFound => tr("файл или папка уже не существует", "the file or folder no longer exists").into(),
             _ => error.to_string(),
         });
     }

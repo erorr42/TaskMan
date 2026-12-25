@@ -5,6 +5,7 @@ use egui::{
     StrokeKind, Ui, Vec2, ViewportCommand, WindowLevel, pos2, vec2,
 };
 
+use crate::lang::tr;
 use crate::model::SortBy;
 use crate::tabs::Tab;
 use crate::{ACCENT, App, KILL_COLOR};
@@ -79,8 +80,8 @@ impl App {
         self.admin_button(ui, admin);
 
         let (look, hint) = match self.on_top {
-            true => (Look::On, "Не держать поверх других окон"),
-            false => (Look::Plain, "Держать поверх других окон"),
+            true => (Look::On, tr("Не держать поверх других окон", "Stop keeping on top")),
+            false => (Look::Plain, tr("Держать поверх других окон", "Keep on top of other windows")),
         };
         if button(ui, "pin", pin, hint, look, draw_pin).clicked() {
             self.on_top = !self.on_top;
@@ -92,8 +93,8 @@ impl App {
         // Эти две кнопки относятся только к списку процессов.
         let here = self.tab == Tab::Processes;
         let (look, hint) = match self.show_graphs {
-            true => (Look::On, "Скрыть графики"),
-            false => (Look::Plain, "Показать графики"),
+            true => (Look::On, tr("Скрыть графики", "Hide graphs")),
+            false => (Look::Plain, tr("Показать графики", "Show graphs")),
         };
         let look = if here { look } else { Look::Off };
         if button(ui, "graphs", graphs, hint, look, draw_graphs).clicked() {
@@ -101,7 +102,7 @@ impl App {
             ui.request_repaint();
         }
         let look = if here { Look::Plain } else { Look::Off };
-        let response = button(ui, "columns", columns, "Выбрать столбцы", look, draw_columns);
+        let response = button(ui, "columns", columns, tr("Выбрать столбцы", "Choose columns"), look, draw_columns);
         egui::Popup::menu(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| self.column_menu(ui));
@@ -116,7 +117,7 @@ impl App {
                 continue;
             }
             let mut on = self.columns.contains(&column);
-            if ui.checkbox(&mut on, title).changed() {
+            if ui.checkbox(&mut on, title.get()).changed() {
                 // Порядок столбцов всегда один и тот же.
                 let old = std::mem::take(&mut self.columns);
                 let keep = |c: &SortBy| if *c == column { on } else { old.contains(c) };
@@ -128,7 +129,7 @@ impl App {
             }
         }
         ui.separator();
-        ui.checkbox(&mut self.memory_percent, "Память в процентах");
+        ui.checkbox(&mut self.memory_percent, tr("Память в процентах", "Memory as a percentage"));
         if self.columns != before {
             self.want_columns();
             ui.request_repaint();
@@ -147,17 +148,17 @@ fn window_buttons(ctx: &egui::Context, [close, maximize, minimize]: [Rect; 3]) {
         .constrain(false)
         .show(ctx, |ui| {
             ui.set_min_size(all.size());
-            if button(ui, "minimize", minimize, "Свернуть", Look::Plain, draw_minimize).clicked() {
+            if button(ui, "minimize", minimize, tr("Свернуть", "Minimize"), Look::Plain, draw_minimize).clicked() {
                 ui.send_viewport_cmd(ViewportCommand::Minimized(true));
             }
             let (hint, draw): (_, Draw) = match maximized {
-                true => ("Свернуть в окно", draw_restore),
-                false => ("Развернуть", draw_maximize),
+                true => (tr("Свернуть в окно", "Restore"), draw_restore),
+                false => (tr("Развернуть", "Maximize"), draw_maximize),
             };
             if button(ui, "maximize", maximize, hint, Look::Plain, draw).clicked() {
                 ui.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
             }
-            if button(ui, "close", close, "Закрыть", Look::Close, draw_close).clicked() {
+            if button(ui, "close", close, tr("Закрыть", "Close"), Look::Close, draw_close).clicked() {
                 ui.send_viewport_cmd(ViewportCommand::Close);
             }
         });

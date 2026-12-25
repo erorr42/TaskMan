@@ -173,11 +173,6 @@ impl Meter {
         }
     }
 
-    /// Столбец скрыт: старые показания больше не нужны.
-    pub fn forget_processes(&mut self) {
-        self.users = (None, HashMap::new());
-    }
-
     fn gpu(&mut self, seconds: f64) -> Option<Gpu> {
         let mut result = Gpu::default();
         let mut nodes = HashMap::new();
@@ -368,8 +363,6 @@ mod tests {
         let known: Vec<f32> = processes.iter().filter_map(|p| p.gpu).collect();
         println!("{elapsed:?}: известно {} из {}", known.len(), processes.len());
         assert!(!known.is_empty() && known.iter().all(|v| (0.0..=100.0).contains(v)));
-        meter.forget_processes();
-        assert!(meter.users.1.is_empty());
     }
 
     /// Сравнение с nvidia-smi и счётчиками Windows глазами:

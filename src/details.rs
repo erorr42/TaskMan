@@ -16,6 +16,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
+use crate::lang::{Text, say, tr};
 use crate::icons::IconId;
 use crate::sys::{self, Handle, ProcKey, Process};
 use crate::{Action, App, OPEN_LOCATION, icon, kill_button, model};
@@ -47,7 +48,7 @@ impl App {
         let parent = match model::parent(list, index) {
             Some(i) => (with_pid(&list[i]), Some(list[i].key)),
             None if process.parent == 0 => ("Windows".into(), None),
-            None => (format!("уже закрыт (PID был {})", process.parent), None),
+            None => (say!("уже закрыт (PID был {})", "already closed (PID was {})", process.parent), None),
         };
         // Имя пользователя Windows иногда ищет в сети, окно ждать этого не должно.
         let (done, result) = channel();
@@ -85,18 +86,18 @@ impl App {
                 ui.add(Label::new(title).truncate());
             });
             if !details.alive {
-                ui.colored_label(ui.visuals().error_fg_color, "Процесс уже завершился");
+                ui.colored_label(ui.visuals().error_fg_color, tr("Процесс уже завершился", "The process has already ended"));
             }
             ui.add_space(8.0);
             for (name, value) in &lines {
-                let parent = details.parent.1.filter(|_| *name == PARENT && details.alive);
+                let parent = details.parent.1.filter(|_| *name == PARENT.get() && details.alive);
                 line(ui, name, |ui| match parent {
                     Some(parent) => {
-                        if ui.link(value).on_hover_text("Показать подробности о нём").clicked() {
+                        if ui.link(value).on_hover_text(tr("Показать подробности о нём", "Show its details")).clicked() {
                             open_parent = Some(parent);
                         }
                     }
-                    None if *name == COMMAND => {
+                    None if *name == COMMAND.get() => {
                         // Параметры бывают на несколько экранов.
                         egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
                             ui.add(Label::new(value).wrap());
@@ -109,17 +110,17 @@ impl App {
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("Скопировать всё").clicked() {
+                if ui.button(tr("Скопировать всё", "Copy all")).clicked() {
                     let text: Vec<String> =
                         lines.iter().map(|(name, value)| format!("{name}: {value}")).collect();
                     ui.ctx().copy_text(text.join("\r\n"));
                 }
-                if ui.add_enabled(details.alive, egui::Button::new(OPEN_LOCATION)).clicked() {
+                if ui.add_enabled(details.alive, egui::Button::new(OPEN_LOCATION.get())).clicked() {
                     action = Some(Action::OpenLocation(key));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = ui.button("Закрыть").clicked();
-                    let kill = kill_button("Завершить", details.alive);
+                    close = ui.button(tr("Закрыть", "Close")).clicked();
+                    let kill = kill_button(tr("Завершить", "End"), details.alive);
                     if ui.add_enabled(details.alive, kill).clicked() {
                         action = Some(Action::Kill(key));
                     }
@@ -139,31 +140,31 @@ impl App {
     }
 }
 
-const PARENT: &str = "Кто запустил";
-const COMMAND: &str = "Параметры запуска";
+const PARENT: Text = Text("Кто запустил", "Started by");
+const COMMAND: Text = Text("Параметры запуска", "Command line");
 
 impl Details {
     fn lines(&self) -> Vec<(&'static str, String)> {
         let p = &self.process;
         let info = |get: fn(&Info) -> Option<String>| match &self.info {
-            None => "загружаю…".to_owned(),
-            Some(info) => get(info).unwrap_or_else(|| "нет доступа".into()),
+            None => tr("загружаю…", "loading…").to_owned(),
+            Some(info) => get(info).unwrap_or_else(|| tr("нет доступа", "no access").into()),
         };
         vec![
-            ("Файл", p.name.to_string()),
+            (tr("Файл", "File"), p.name.to_string()),
             ("PID", p.key.pid.to_string()),
-            ("Расположение", info(|i| i.path.clone())),
-            (COMMAND, info(|i| i.command.clone())),
-            (PARENT, self.parent.0.clone()),
-            ("Когда запущен", started(p.key.created)),
-            ("Пользователь", info(|i| i.user.clone())),
+            (tr("Расположение", "Location"), info(|i| i.path.clone())),
+            (COMMAND.get(), info(|i| i.command.clone())),
+            (PARENT.get(), self.parent.0.clone()),
+            (tr("Когда запущен", "Started"), started(p.key.created)),
+            (tr("Пользователь", "User"), info(|i| i.user.clone())),
             (
-                "Права",
-                info(|i| Some(if i.admin? { "администратора" } else { "обычные" }.into())),
+                tr("Права", "Rights"),
+                info(|i| Some(if i.admin? { tr("администратора", "administrator") } else { tr("обычные", "standard") }.into())),
             ),
             (
-                "Нагрузка",
-                format!("процессор {:.1}%, память {:.1} МБ", p.cpu, p.memory as f64 / 1048576.0),
+                tr("Нагрузка", "Load"),
+                say!("процессор {:.1}%, память {:.1} МБ", "processor {:.1}%, memory {:.1} MB", p.cpu, p.memory as f64 / 1048576.0),
             ),
         ]
     }
@@ -232,7 +233,7 @@ fn command_line(handle: &Handle) -> Option<String> {
         }
         let text = std::slice::from_raw_parts(text.Buffer, text.Length as usize / 2);
         let text = String::from_utf16_lossy(text).trim().to_owned();
-        Some(if text.is_empty() { "нет".into() } else { text })
+        Some(if text.is_empty() { tr("нет", "none").into() } else { text })
     }
 }
 
@@ -306,12 +307,13 @@ impl Drop for Token {
 
 fn started(created: i64) -> String {
     let Some(time) = local_time(created).filter(|_| created > 0) else {
-        return "неизвестно".into();
+        return tr("неизвестно", "unknown").into();
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let ago = now - (created / 10_000_000 - 11_644_473_600);
-    format!(
+    say!(
         "{:02}.{:02}.{} в {:02}:{:02}:{:02} ({})",
+        "{:02}.{:02}.{} at {:02}:{:02}:{:02} ({})",
         time.wDay,
         time.wMonth,
         time.wYear,
@@ -322,7 +324,8 @@ fn started(created: i64) -> String {
     )
 }
 
-fn local_time(created: i64) -> Option<SYSTEMTIME> {
+/// Время по часам пользователя; на входе — единицы по 100 нс, как их хранит Windows.
+pub fn local_time(created: i64) -> Option<SYSTEMTIME> {
     let time =
         FILETIME { dwLowDateTime: created as u32, dwHighDateTime: (created >> 32) as u32 };
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
@@ -337,10 +340,10 @@ fn local_time(created: i64) -> Option<SYSTEMTIME> {
 fn elapsed(time: Duration) -> String {
     let minutes = time.as_secs() / 60;
     match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
-        (0, 0, 0) => "меньше минуты назад".into(),
-        (0, 0, m) => format!("{m} мин назад"),
-        (0, h, m) => format!("{h} ч {m} мин назад"),
-        (d, h, _) => format!("{d} дн. {h} ч назад"),
+        (0, 0, 0) => tr("меньше минуты назад", "less than a minute ago").into(),
+        (0, 0, m) => say!("{m} мин назад", "{m} min ago"),
+        (0, h, m) => say!("{h} ч {m} мин назад", "{h} h {m} min ago"),
+        (d, h, _) => say!("{d} дн. {h} ч назад", "{d} d {h} h ago"),
     }
 }
 

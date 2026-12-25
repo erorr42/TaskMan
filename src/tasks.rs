@@ -11,6 +11,7 @@ use windows::Win32::System::TaskScheduler::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{BSTR, Interface, Result};
 
+use crate::lang::{Text, say, tr};
 use crate::autostart::{EVERYONE, Entry, NEED_ADMIN, ONLY_YOU, Source, expand, program};
 
 /// Задания самой Windows: их отключение может что-нибудь сломать.
@@ -21,7 +22,7 @@ pub fn list() -> std::result::Result<Vec<Entry>, String> {
     // SAFETY: обычные вызовы COM, все объекты живут внутри функции.
     unsafe {
         let root = connect().and_then(|s| s.GetFolder(&BSTR::from("\\")));
-        let root = root.map_err(|e| format!("Планировщик не ответил: {}", e.message()))?;
+        let root = root.map_err(|e| say!("Планировщик не ответил: {}", "Task Scheduler did not respond: {}", e.message()))?;
         walk(&root, &mut entries);
     }
     Ok(entries)
@@ -36,7 +37,7 @@ pub fn set_enabled(path: &str, enabled: bool) -> std::result::Result<(), String>
             .and_then(|task| task.SetEnabled(VARIANT_BOOL::from(enabled)))
     };
     done.map_err(|e| match e.code() {
-        E_ACCESSDENIED => NEED_ADMIN.into(),
+        E_ACCESSDENIED => NEED_ADMIN.get().into(),
         _ => e.message(),
     })
 }
@@ -86,17 +87,17 @@ unsafe fn read(task: &IRegisteredTask) -> Result<Option<Entry>> {
         Ok(Some(Entry {
             name: short_name(&task.Name()?.to_string()),
             file: command.as_deref().and_then(program),
-            command: command.unwrap_or_else(|| "внутренний компонент".into()),
+            command: command.unwrap_or_else(|| tr("внутренний компонент", "internal component").into()),
             enabled: task.Enabled()?.as_bool(),
             who,
-            place: "Планировщик",
+            place: Text("Планировщик", "Scheduler"),
             source: Source::Task(task.Path()?.to_string()),
         }))
     }
 }
 
 /// Для кого срабатывает задание при запуске; `None`, если оно запускается иначе.
-unsafe fn starts_with_windows(definition: &ITaskDefinition) -> Result<Option<&'static str>> {
+unsafe fn starts_with_windows(definition: &ITaskDefinition) -> Result<Option<Text>> {
     // SAFETY: обычные вызовы COM, указатели ведут на локальные переменные.
     unsafe {
         let triggers = definition.Triggers()?;
@@ -120,7 +121,7 @@ unsafe fn starts_with_windows(definition: &ITaskDefinition) -> Result<Option<&'s
                 if user.is_empty() {
                     return Ok(Some(EVERYONE));
                 }
-                who = Some(if is_me(&user.to_string()) { ONLY_YOU } else { "один пользователь" });
+                who = Some(if is_me(&user.to_string()) { ONLY_YOU } else { Text("один пользователь", "one user") });
             }
         }
         Ok(who)
@@ -244,7 +245,7 @@ mod tests {
         let list = list().unwrap();
         println!("{:?}", start.elapsed());
         for entry in list {
-            println!("{} | {} | {} | {}", entry.name, entry.command, entry.who, entry.enabled);
+            println!("{} | {} | {} | {}", entry.name, entry.command, entry.who.get(), entry.enabled);
             let Source::Task(path) = &entry.source else { panic!() };
             assert!(!entry.name.is_empty() && !path.starts_with("\\Microsoft\\Windows\\"));
         }

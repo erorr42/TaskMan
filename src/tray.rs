@@ -30,6 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NULL, WM_RBUTTONUP, WM_SYSCOMMAND, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+use crate::lang::{say, tr};
 use crate::graphs::{mem_percent, speed};
 use crate::sys::Snapshot;
 
@@ -263,7 +264,7 @@ impl State {
         // SAFETY: меню создаётся и удаляется здесь же, строки живы до его закрытия.
         let chosen = unsafe {
             let menu = CreatePopupMenu();
-            let (open, close) = (wide("Открыть"), wide("Закрыть программу"));
+            let (open, close) = (wide(tr("Открыть", "Open")), wide(tr("Закрыть программу", "Close the program")));
             AppendMenuW(menu, MF_STRING, OPEN, open.as_ptr());
             AppendMenuW(menu, MF_STRING, CLOSE, close.as_ptr());
             SetMenuDefaultItem(menu, OPEN as u32, 0);
@@ -291,8 +292,9 @@ impl State {
 fn tip(s: &Snapshot) -> String {
     let percent = |v: Option<f32>| v.map_or("–".to_owned(), |v| format!("{v:.0}%"));
     let net = s.load.net.map_or("–".to_owned(), |n| speed(n.down + n.up));
-    format!(
+    say!(
         "Процессор {:.0}%, память {:.0}%\nДиск {}, видеокарта {}\nСеть {net}",
+        "Processor {:.0}%, memory {:.0}%\nDisk {}, graphics {}\nNetwork {net}",
         s.cpu,
         mem_percent(s),
         percent(s.load.disk.map(|d| d.busy)),

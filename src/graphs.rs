@@ -8,6 +8,7 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 
+use crate::lang::{say, tr};
 use crate::sys::Snapshot;
 
 /// Сколько секунд видно на графике.
@@ -16,11 +17,11 @@ const HEIGHT: f32 = 86.0;
 /// График сети не увеличивает мелкий фоновый обмен до целой горы.
 const MIN_SPEED: f32 = 100.0 * 1024.0;
 
-const CPU: Color32 = Color32::from_rgb(56, 142, 222);
-const MEMORY: Color32 = Color32::from_rgb(160, 98, 210);
-const DISK: Color32 = Color32::from_rgb(70, 168, 86);
+pub const CPU: Color32 = Color32::from_rgb(56, 142, 222);
+pub const MEMORY: Color32 = Color32::from_rgb(160, 98, 210);
+pub const DISK: Color32 = Color32::from_rgb(70, 168, 86);
 const NET: Color32 = Color32::from_rgb(206, 146, 36);
-const GPU: Color32 = Color32::from_rgb(222, 88, 146);
+pub const GPU: Color32 = Color32::from_rgb(222, 88, 146);
 
 /// Пауза между кадрами, пока графики просто ползут. Они сдвигаются на несколько пикселей
 /// в секунду, поэтому чаще рисовать незачем.
@@ -97,7 +98,7 @@ impl Graphs {
         ui.spacing_mut().item_spacing.x = 12.0;
         let threads: u32 = s.processes.iter().map(|p| p.threads).sum();
         let percent = |v: f32| format!("{v:.0}%");
-        let missing = || "нет данных".to_owned();
+        let missing = || tr("нет данных", "no data").to_owned();
         let dash = || "–".to_owned();
         let load = &s.load;
         let mut toggled = false;
@@ -111,33 +112,33 @@ impl Graphs {
                 describe: &percent,
                 opened: None,
             };
-            let detail = format!("потоков: {threads}");
-            let cpu = Graph { opened: Some(self.show_cores), ..graph("Процессор", CPU, &self.cpu) };
+            let detail = say!("потоков: {threads}", "threads: {threads}");
+            let cpu = Graph { opened: Some(self.show_cores), ..graph(tr("Процессор", "Processor"), CPU, &self.cpu) };
             toggled = cpu.show(&mut c[0], &percent(s.cpu), &detail);
 
             let detail = of(s.mem_used, s.mem_total);
             let value = percent(mem_percent(s));
-            graph("Память", MEMORY, &self.memory).show(&mut c[1], &value, &detail);
+            graph(tr("Память", "Memory"), MEMORY, &self.memory).show(&mut c[1], &value, &detail);
 
             let value = load.disk.map_or_else(dash, |d| percent(d.busy));
-            let detail = load.disk.map_or_else(missing, |d| pair("чтение", d.read, "запись", d.write));
-            graph("Диск", DISK, &self.disk).show(&mut c[2], &value, &detail);
+            let detail = load.disk.map_or_else(missing, |d| pair(tr("чтение", "read"), d.read, tr("запись", "write"), d.write));
+            graph(tr("Диск", "Disk"), DISK, &self.disk).show(&mut c[2], &value, &detail);
 
             let value = load.net.map_or_else(dash, |n| speed(n.down + n.up));
             let detail = load.net.map_or_else(missing, |n| pair("↓", n.down, "↑", n.up));
             let net = Graph {
                 top: self.net_top,
                 describe: &|v| speed(f64::from(v)),
-                ..graph("Сеть", NET, &self.net)
+                ..graph(tr("Сеть", "Network"), NET, &self.net)
             };
             net.show(&mut c[3], &value, &detail);
 
             let value = load.gpu.map_or_else(dash, |g| percent(g.busy));
             let detail = load.gpu.map_or_else(missing, |g| match g.memory_total {
-                0 => "без своей памяти".into(),
-                total => format!("память {}", of(g.memory_used, total)),
+                0 => tr("без своей памяти", "no memory of its own").into(),
+                total => say!("память {}", "memory {}", of(g.memory_used, total)),
             });
-            graph("Видеокарта", GPU, &self.gpu).show(&mut c[4], &value, &detail);
+            graph(tr("Видеокарта", "Graphics"), GPU, &self.gpu).show(&mut c[4], &value, &detail);
         });
         ui.spacing_mut().item_spacing.x = gap;
         self.show_cores ^= toggled;
@@ -246,23 +247,7 @@ impl Graph<'_> {
     fn plot(&self, painter: &Painter, rect: Rect, width: f32) {
         let points: Vec<Pos2> =
             self.history.iter().enumerate().map(|(i, v)| self.point(rect, i, *v)).collect();
-        if points.len() > 1 {
-            let mut fill = Mesh::default();
-            for (i, p) in points.iter().enumerate() {
-                // Чем выше точка, тем гуще цвет под ней.
-                let height = (rect.bottom() - p.y) / rect.height();
-                fill.colored_vertex(*p, self.color.gamma_multiply(0.18 + 0.4 * height));
-                let bottom = Pos2::new(p.x, rect.bottom());
-                fill.colored_vertex(bottom, self.color.gamma_multiply(0.06));
-                if i > 0 {
-                    let n = i as u32 * 2;
-                    fill.add_triangle(n - 2, n - 1, n);
-                    fill.add_triangle(n - 1, n, n + 1);
-                }
-            }
-            painter.add(fill);
-            painter.line(points, Stroke::new(width, self.color));
-        }
+        area(painter, rect, points, width, self.color);
     }
 
     fn paint(&self, ui: &Ui, rect: Rect, pointer: Option<Pos2>) {
@@ -283,7 +268,7 @@ impl Graph<'_> {
         let small = FontId::proportional(10.5);
         painter.text(corner, Align2::LEFT_TOP, (self.describe)(self.top), small.clone(), weak);
         if let Some(opened) = self.opened {
-            let text = if opened { "▼ по ядрам" } else { "► по ядрам" };
+            let text = if opened { tr("▼ по ядрам", "▼ by core") } else { tr("► по ядрам", "► by core") };
             let corner = rect.right_top() + Vec2::new(-4.0, 1.0);
             painter.text(corner, Align2::RIGHT_TOP, text, small, visuals.text_color());
         }
@@ -295,22 +280,49 @@ impl Graph<'_> {
         let v = self.history[i];
         let at = self.point(rect, i, v);
         let text = match ago {
-            0 => format!("{} сейчас", (self.describe)(v)),
-            ago => format!("{}, {ago} с назад", (self.describe)(v)),
+            0 => say!("{} сейчас", "{} now", (self.describe)(v)),
+            ago => say!("{}, {ago} с назад", "{}, {ago} s ago", (self.describe)(v)),
         };
-        let strong = visuals.strong_text_color();
-        painter.vline(at.x, rect.y_range(), Stroke::new(1.0, strong.gamma_multiply(0.5)));
-        painter.circle_filled(at, 3.0, self.color);
-        let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), strong);
-        let frame = galley.size() + Vec2::new(10.0, 6.0);
-        // Подпись держится рядом с линией, но не выходит за край графика.
-        let x = if at.x + 8.0 + frame.x > rect.right() { at.x - 8.0 - frame.x } else { at.x + 8.0 };
-        let x = x.clamp(rect.left(), (rect.right() - frame.x).max(rect.left()));
-        let place = Rect::from_min_size(Pos2::new(x, rect.top() + 6.0), frame);
-        painter.rect_filled(place, 4.0, visuals.window_fill);
-        painter.rect_stroke(place, 4.0, visuals.window_stroke, StrokeKind::Inside);
-        painter.galley(place.min + Vec2::new(5.0, 3.0), galley, strong);
+        mark(ui, &painter, rect, at, text, self.color);
     }
+}
+
+/// Линия и заливка под ней.
+pub fn area(painter: &Painter, rect: Rect, points: Vec<Pos2>, width: f32, color: Color32) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut fill = Mesh::default();
+    for (i, p) in points.iter().enumerate() {
+        // Чем выше точка, тем гуще цвет под ней.
+        let height = (rect.bottom() - p.y) / rect.height();
+        fill.colored_vertex(*p, color.gamma_multiply(0.18 + 0.4 * height));
+        fill.colored_vertex(Pos2::new(p.x, rect.bottom()), color.gamma_multiply(0.06));
+        if i > 0 {
+            let n = i as u32 * 2;
+            fill.add_triangle(n - 2, n - 1, n);
+            fill.add_triangle(n - 1, n, n + 1);
+        }
+    }
+    painter.add(fill);
+    painter.line(points, Stroke::new(width, color));
+}
+
+/// Вертикальная линия через точку графика и подпись рядом с ней.
+pub fn mark(ui: &Ui, painter: &Painter, rect: Rect, at: Pos2, text: String, color: Color32) {
+    let visuals = ui.visuals();
+    let strong = visuals.strong_text_color();
+    painter.vline(at.x, rect.y_range(), Stroke::new(1.0, strong.gamma_multiply(0.5)));
+    painter.circle_filled(at, 3.0, color);
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.5), strong);
+    let frame = galley.size() + Vec2::new(10.0, 6.0);
+    // Подпись держится рядом с линией, но не выходит за край графика.
+    let x = if at.x + 8.0 + frame.x > rect.right() { at.x - 8.0 - frame.x } else { at.x + 8.0 };
+    let x = x.clamp(rect.left(), (rect.right() - frame.x).max(rect.left()));
+    let place = Rect::from_min_size(Pos2::new(x, rect.top() + 6.0), frame);
+    painter.rect_filled(place, 4.0, visuals.window_fill);
+    painter.rect_stroke(place, 4.0, visuals.window_stroke, StrokeKind::Inside);
+    painter.galley(place.min + Vec2::new(5.0, 3.0), galley, strong);
 }
 
 /// Плавно приближает значение к цели; ближе `snap` сразу становится ей равным.
@@ -342,24 +354,24 @@ pub fn mem_percent(s: &Snapshot) -> f32 {
 
 fn of(used: u64, total: u64) -> String {
     let gib = |bytes: u64| bytes as f64 / 1024.0 / 1024.0 / 1024.0;
-    format!("{:.1} из {:.1} ГБ", gib(used), gib(total))
+    say!("{:.1} из {:.1} ГБ", "{:.1} of {:.1} GB", gib(used), gib(total))
 }
 
 /// Две скорости в общих единицах, чтобы их было легко сравнить.
 fn pair(first: &str, a: f64, second: &str, b: f64) -> String {
     let mib = 1024.0 * 1024.0;
     if a.max(b) < mib {
-        format!("{first} {:.0}, {second} {:.0} КБ/с", (a / 1024.0).ceil(), (b / 1024.0).ceil())
+        say!("{first} {:.0}, {second} {:.0} КБ/с", "{first} {:.0}, {second} {:.0} KB/s", (a / 1024.0).ceil(), (b / 1024.0).ceil())
     } else {
-        format!("{first} {:.1}, {second} {:.1} МБ/с", a / mib, b / mib)
+        say!("{first} {:.1}, {second} {:.1} МБ/с", "{first} {:.1}, {second} {:.1} MB/s", a / mib, b / mib)
     }
 }
 
 pub fn speed(bytes: f64) -> String {
     if bytes < 1024.0 * 1024.0 {
-        format!("{:.0} КБ/с", (bytes / 1024.0).ceil())
+        say!("{:.0} КБ/с", "{:.0} KB/s", (bytes / 1024.0).ceil())
     } else {
-        format!("{:.1} МБ/с", bytes / 1024.0 / 1024.0)
+        say!("{:.1} МБ/с", "{:.1} MB/s", bytes / 1024.0 / 1024.0)
     }
 }
 

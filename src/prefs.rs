@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::lang;
 use crate::model::{Mode, SortBy};
 
-pub const MIN_SIZE: [f64; 2] = [700.0, 400.0];
+pub const MIN_SIZE: [f64; 2] = [760.0, 400.0];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
@@ -19,6 +20,7 @@ pub struct Prefs {
     pub on_top: bool,
     pub memory_percent: bool,
     pub columns: Vec<SortBy>,
+    pub english: bool,
 }
 
 impl Default for Prefs {
@@ -42,6 +44,7 @@ impl Default for Prefs {
                 SortBy::Gpu,
                 SortBy::Threads,
             ],
+            english: lang::windows_is_english(),
         }
     }
 }
@@ -101,6 +104,11 @@ fn parse(text: &str) -> Prefs {
             "memory_percent" => {
                 prefs.memory_percent = value.parse().unwrap_or(prefs.memory_percent);
             }
+            "language" => match value {
+                "ru" => prefs.english = false,
+                "en" => prefs.english = true,
+                _ => {}
+            },
             "columns" => {
                 let shown: Vec<&str> = value.split(',').map(str::trim).collect();
                 // Без имени список не имеет смысла, оно показано всегда.
@@ -130,6 +138,7 @@ fn to_text(prefs: &Prefs) -> String {
         ("on_top", prefs.on_top.to_string()),
         ("memory_percent", prefs.memory_percent.to_string()),
         ("columns", columns.join(",")),
+        ("language", if prefs.english { "en" } else { "ru" }.to_string()),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}\n"))
@@ -162,6 +171,7 @@ mod tests {
                     on_top: true,
                     memory_percent: true,
                     columns: vec![SortBy::Name, SortBy::Gpu, SortBy::Command],
+                    english: true,
                 };
                 save(&file, &prefs).unwrap();
                 assert_eq!(load(&file), prefs);

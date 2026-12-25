@@ -1,0 +1,62 @@
+# Process Manager (taskman)
+
+[Русский](README.md)
+
+A small and fast process manager for Windows 10 and 11. It is written in Rust,
+consists of a single file and needs no installation.
+
+![Load history](docs/history-en.png)
+
+## Features
+
+- **Processes:** search, sorting, grouping by program or a tree, readable names and icons.
+- **Columns:** right-click the table header to choose them: status, publisher, user, GPU load, command line and more.
+- **Control:** end a process, a group or a process with its children, change priority, open the file location.
+- **Freezing:** pause a program without closing it and let it continue later from the same point.
+- **History:** what loaded the processor, memory, disk and graphics card over the last 24 hours, even while minimized. Right-click a program to open its folder, even after it was closed.
+- **Details:** path, command line, user, rights and what started the process.
+- **Live graphs:** processor (total and by core), memory, disk, network and graphics card.
+- **Startup:** everything that starts with Windows, including Microsoft Store apps and third-party scheduled tasks.
+- **Locked files:** drop in a file or folder that cannot be deleted to see which process is using it.
+- **Tray icon:** shows processor load while the window is minimized.
+
+The light or dark theme follows Windows. The interface is in English and Russian: the first start uses
+the Windows language, and the button in the bottom right corner switches it.
+
+## Download
+
+Ready-made programs are in the Releases section.
+
+| File | For |
+|---|---|
+| `taskman-…-x64.zip` | regular 64-bit Windows 10 and 11, Windows 11 on ARM |
+| `taskman-…-x86.zip` | 32-bit Windows 10 and Windows 10 on ARM |
+
+Unpack the archive and run the program. It has no digital signature, so Windows may show a warning.
+To continue, click “More info” → “Run anyway”.
+
+The program has been tested on 64-bit Windows 10 22H2. It should also work on Windows 11, ARM and
+32-bit systems, but it has not been tested there yet.
+
+## Good to know
+
+- Nothing is sent to the internet. Settings are stored in `%APPDATA%\taskman\settings.txt`.
+- History is kept only in memory and is erased when the program is closed.
+- A frozen program stays frozen after this one is closed. Open it again to unfreeze.
+- Parts of Windows that the computer could hang without cannot be frozen.
+- Some system processes need administrator rights: use the shield button in the top bar.
+- A dash in the GPU column means that Windows does not show this value without administrator rights.
+- Dragging files into the window does not work with administrator rights. This is how Windows works.
+
+## Building
+
+You need a recent stable Rust and the C++ tools from Visual Studio Build Tools.
+
+```powershell
+cargo build --release
+```
+
+## License
+
+[MIT](LICENSE). Licenses of the libraries and fonts used are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+The pictures show made-up data.

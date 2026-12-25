@@ -18,9 +18,17 @@ BEGIN
             VALUE "FileVersion", "0.1.0"
             VALUE "ProductVersion", "0.1.0"
         END
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Process Manager"
+            VALUE "ProductName", "Process Manager"
+            VALUE "OriginalFilename", "taskman.exe"
+            VALUE "FileVersion", "0.1.0"
+            VALUE "ProductVersion", "0.1.0"
+        END
     END
     BLOCK "VarFileInfo"
     BEGIN
-        VALUE "Translation", 0x0419, 1200
+        VALUE "Translation", 0x0419, 1200, 0x0409, 1200
     END
 END

@@ -6,12 +6,16 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::lang::{Text, say, tr};
 use crate::load::Load;
 
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessorPerformanceInformation,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, GetLastError, HANDLE, HWND, LPARAM,
+    RtlNtStatusToDosError,
+};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount,
@@ -27,18 +31,19 @@ const SYSTEM_PROCESS_INFORMATION_CLASS: i32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 
 const PROCESS_TERMINATE: u32 = 0x0001;
+const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 const PROCESS_SET_INFORMATION: u32 = 0x0200;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-pub const ALREADY_GONE: &str = "процесс уже завершился";
+pub const ALREADY_GONE: Text = Text("процесс уже завершился", "the process has already ended");
 const STILL_ACTIVE: u32 = 259;
 
-pub const PRIORITIES: [(u32, &str); 5] = [
-    (0x80, "Высокий"),
-    (0x8000, "Выше среднего"),
-    (0x20, "Обычный"),
-    (0x4000, "Ниже среднего"),
-    (0x40, "Низкий"),
+pub const PRIORITIES: [(u32, Text); 5] = [
+    (0x80, Text("Высокий", "High")),
+    (0x8000, Text("Выше среднего", "Above normal")),
+    (0x20, Text("Обычный", "Normal")),
+    (0x4000, Text("Ниже среднего", "Below normal")),
+    (0x40, Text("Низкий", "Low")),
 ];
 
 /// PID Windows использует повторно, поэтому процесс определяет пара PID + время запуска.
@@ -62,8 +67,8 @@ impl Status {
     pub fn text(self) -> &'static str {
         match self {
             Self::Running => "",
-            Self::Suspended => "Приостановлен",
-            Self::Hung => "Не отвечает",
+            Self::Suspended => tr("Приостановлен", "Suspended"),
+            Self::Hung => tr("Не отвечает", "Not responding"),
         }
     }
 }
@@ -359,11 +364,11 @@ impl Collector {
                 continue;
             }
             if status < 0 {
-                return Err(format!("Windows не отдала список процессов (0x{status:08X})"));
+                return Err(say!("Windows не отдала список процессов (0x{status:08X})", "Windows did not return the process list (0x{status:08X})"));
             }
             return Ok((needed as usize).min(bytes));
         }
-        Err("Список процессов растёт быстрее, чем читается".into())
+        Err(tr("Список процессов растёт быстрее, чем читается", "The process list grows faster than it can be read").into())
     }
 }
 
@@ -397,7 +402,7 @@ fn busy(before: &RawCore, after: &RawCore) -> f32 {
 
 fn read_name(raw: &RawProcess) -> Arc<str> {
     if raw.name_ptr.is_null() || raw.name_len == 0 {
-        return if raw.pid == 0 { "Бездействие системы" } else { "Система" }.into();
+        return if raw.pid == 0 { tr("Бездействие системы", "System idle") } else { tr("Система", "System") }.into();
     }
     // SAFETY: ядро кладёт имя в тот же буфер, длина указана в байтах.
     let wide = unsafe { std::slice::from_raw_parts(raw.name_ptr, raw.name_len as usize / 2) };
@@ -439,7 +444,7 @@ impl Handle {
         let actual =
             ((created.dwHighDateTime as u64) << 32 | created.dwLowDateTime as u64) as i64;
         if actual != key.created {
-            return Err(ALREADY_GONE.into());
+            return Err(ALREADY_GONE.get().into());
         }
         Ok(handle)
     }
@@ -459,30 +464,107 @@ fn last_error() -> String {
 
 pub fn describe(code: u32) -> String {
     match code {
-        5 => "нет доступа: нужны права администратора или процесс защищён Windows".into(),
-        87 => ALREADY_GONE.into(),
+        5 => tr("нет доступа: нужны права администратора или процесс защищён Windows", "access denied: administrator rights are needed or the process is protected by Windows").into(),
+        87 => ALREADY_GONE.get().into(),
         code => std::io::Error::from_raw_os_error(code as i32).to_string(),
     }
 }
 
-pub fn terminate(key: ProcKey) -> Result<(), String> {
-    let handle = Handle::open(key, PROCESS_TERMINATE)?;
+/// Запись о закрывшемся процессе живёт, пока его дескриптор держит кто-то ещё.
+fn has_exited(handle: &Handle) -> bool {
+    let mut code = STILL_ACTIVE;
+    // SAFETY: дескриптор действителен, указатель ведёт на локальную переменную.
+    let known = unsafe { GetExitCodeProcess(handle.0, &mut code) } != 0;
+    known && code != STILL_ACTIVE
+}
+
+fn is_critical(handle: &Handle) -> Result<bool, String> {
     let mut critical = 0;
     // SAFETY: дескриптор действителен.
     if unsafe { IsProcessCritical(handle.0, &mut critical) } == 0 {
         return Err(last_error());
     }
-    if critical != 0 {
-        return Err("это критический процесс, без него Windows аварийно остановится".into());
+    Ok(critical != 0)
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+/// Без этих частей Windows перестают работать экран, ввод или само окно диспетчера,
+/// и разморозить их было бы уже нечем.
+const NEVER_FREEZE: [&str; 8] = [
+    "explorer.exe",
+    "dwm.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "sihost.exe",
+    "ctfmon.exe",
+    "fontdrvhost.exe",
+    "conhost.exe",
+];
+
+fn is_part_of_windows(path: &str) -> bool {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+    let (path, folder) = (path.to_lowercase(), format!("{}\\", windir.to_lowercase()));
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    path.starts_with(&folder) && NEVER_FREEZE.contains(&name)
+}
+
+/// Останавливает все потоки процесса или пускает их дальше. Память процесса остаётся как была.
+pub fn set_frozen(key: ProcKey, frozen: bool) -> Result<(), String> {
+    if key.pid == std::process::id() {
+        let text = tr("диспетчер не может заморозить сам себя", "this program cannot freeze itself");
+        return Err(text.into());
+    }
+    let handle = Handle::open(key, PROCESS_SUSPEND_RESUME)?;
+    if has_exited(&handle) {
+        return Err(ALREADY_GONE.get().into());
+    }
+    if frozen && (is_critical(&handle)? || image_path(key).is_none_or(|p| is_part_of_windows(&p))) {
+        let text = tr(
+            "это часть Windows, без неё компьютер может зависнуть",
+            "this is a part of Windows, the computer could hang without it",
+        );
+        return Err(text.into());
+    }
+    // SAFETY: дескриптор открыт с правом PROCESS_SUSPEND_RESUME.
+    let status = unsafe {
+        if frozen { NtSuspendProcess(handle.0) } else { NtResumeProcess(handle.0) }
+    };
+    // SAFETY: функция без условий, переводит один код ошибки в другой.
+    if status < 0 { Err(describe(unsafe { RtlNtStatusToDosError(status) })) } else { Ok(()) }
+}
+
+/// Кто из этих процессов так и не проснулся: его остановил кто-то ещё.
+pub fn still_frozen(keys: &[ProcKey]) -> Vec<ProcKey> {
+    let mut left = keys.to_vec();
+    // Потокам нужно мгновение, чтобы снова пойти.
+    for _ in 0..5 {
+        if left.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let Ok(snapshot) = Collector::new().sample() else { return Vec::new() };
+        let asleep = |p: &&Process| p.status == Status::Suspended;
+        let asleep: HashSet<_> = snapshot.processes.iter().filter(asleep).map(|p| p.key).collect();
+        left.retain(|key| asleep.contains(key));
+    }
+    left
+}
+
+pub fn terminate(key: ProcKey) -> Result<(), String> {
+    let handle = Handle::open(key, PROCESS_TERMINATE)?;
+    if is_critical(&handle)? {
+        return Err(tr("это критический процесс, без него Windows аварийно остановится", "this is a critical process, Windows would crash without it").into());
     }
     // SAFETY: дескриптор открыт с правом PROCESS_TERMINATE.
     if unsafe { TerminateProcess(handle.0, 1) } == 0 {
         let error = last_error();
         // Для уже закрывшегося процесса Windows отвечает «нет доступа».
-        let mut code = STILL_ACTIVE;
-        // SAFETY: дескриптор действителен, указатель ведёт на локальную переменную.
-        let known = unsafe { GetExitCodeProcess(handle.0, &mut code) } != 0;
-        return Err(if known && code != STILL_ACTIVE { ALREADY_GONE.into() } else { error });
+        return Err(if has_exited(&handle) { ALREADY_GONE.get().into() } else { error });
     }
     Ok(())
 }
@@ -534,7 +616,7 @@ fn sysnative(path: &str, windir: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
@@ -616,20 +698,69 @@ mod tests {
         assert!((average - snapshot.cpu).abs() < 15.0, "{average} и {}", snapshot.cpu);
     }
 
+    /// Поток останавливается, только когда до него дойдёт очередь на процессоре.
+    /// Ждёт этого до двух секунд и возвращает последнее состояние процесса.
+    pub fn settled(pid: u32, expected: Status) -> Status {
+        let start = Instant::now();
+        loop {
+            let status = find(&Collector::new().sample().unwrap(), pid).unwrap().status;
+            if status == expected || start.elapsed().as_secs() >= 2 {
+                return status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn notices_suspended_process() {
         // Процесс создаётся остановленным и ни разу не запускается.
         const CREATE_SUSPENDED: u32 = 4;
         use std::os::windows::process::CommandExt;
         let mut child = Command::new("ping").creation_flags(CREATE_SUSPENDED).spawn().unwrap();
+        let status = settled(child.id(), Status::Suspended);
         let snapshot = Collector::new().sample().unwrap();
-        let status = find(&snapshot, child.id()).unwrap().status;
         let me = find(&snapshot, std::process::id()).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!((status, me.status), (Status::Suspended, Status::Running));
         assert!(me.handles > 0);
         assert!(!hung_processes().contains(&std::process::id()));
+    }
+
+    #[test]
+    fn freezes_and_wakes_process() {
+        let mut child = Command::new("ping").args(["-n", "30", "127.0.0.1"]).spawn().unwrap();
+        let find_child = || {
+            let snapshot = Collector::new().sample().unwrap();
+            find(&snapshot, child.id()).cloned().unwrap()
+        };
+        let key = find_child().key;
+        let frozen = set_frozen(key, true);
+        let asleep = settled(child.id(), Status::Suspended);
+        // Остановлен дважды: одного раза, чтобы разбудить, не хватит.
+        set_frozen(key, true).unwrap();
+        set_frozen(key, false).unwrap();
+        let left = still_frozen(&[key]);
+        set_frozen(key, false).unwrap();
+        let awake = still_frozen(&[key]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!((frozen, asleep), (Ok(()), Status::Suspended));
+        assert_eq!((left, awake), (vec![key], vec![]));
+        assert_eq!(set_frozen(key, true).unwrap_err(), ALREADY_GONE.get());
+    }
+
+    /// Проверяется только отказ: настоящий Проводник тест не трогает.
+    #[test]
+    fn does_not_freeze_windows_or_itself() {
+        let windir = std::env::var("WINDIR").unwrap();
+        assert!(is_part_of_windows(&format!("{windir}\\explorer.exe")));
+        assert!(is_part_of_windows(&format!("{windir}\\System32\\DWM.exe")));
+        assert!(!is_part_of_windows(&format!("{windir}\\System32\\notepad.exe")));
+        assert!(!is_part_of_windows("D:\\Games\\explorer.exe"));
+        let snapshot = Collector::new().sample().unwrap();
+        let me = find(&snapshot, std::process::id()).unwrap().key;
+        assert!(set_frozen(me, true).unwrap_err().contains("сам себя"));
     }
 
     #[test]
@@ -644,7 +775,7 @@ mod tests {
 
         terminate(key).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(1));
-        assert_eq!(terminate(key).unwrap_err(), ALREADY_GONE);
+        assert_eq!(terminate(key).unwrap_err(), ALREADY_GONE.get());
     }
 
     #[test]

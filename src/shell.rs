@@ -1,5 +1,6 @@
 //! Проводник и буфер обмена Windows.
 
+use crate::lang::{say, tr};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::HWND;
@@ -33,8 +34,8 @@ pub fn show_in_folder(path: &str) -> Result<(), String> {
     };
     match code {
         Some(code) if code >= 0 => Ok(()),
-        Some(code) => Err(format!("Проводник не открыл папку (0x{code:08X})")),
-        None => Err("файл программы не найден".into()),
+        Some(code) => Err(say!("Проводник не открыл папку (0x{code:08X})", "Explorer did not open the folder (0x{code:08X})")),
+        None => Err(tr("файл программы не найден", "the program file was not found").into()),
     }
 }
 

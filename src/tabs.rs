@@ -8,6 +8,7 @@ use std::time::Duration;
 use egui::{Align, Id, Label, Layout, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
+use crate::lang::{Text, say, tr};
 use crate::autostart::{Entry, Loader};
 use crate::icons::IconId;
 use crate::locks::{Check, Holder, Report};
@@ -20,12 +21,14 @@ pub enum Tab {
     Processes,
     Autostart,
     Locks,
+    History,
 }
 
-pub const TABS: [(Tab, &str); 3] = [
-    (Tab::Processes, "Процессы"),
-    (Tab::Autostart, "Автозагрузка"),
-    (Tab::Locks, "Кто держит файл"),
+pub const TABS: [(Tab, Text); 4] = [
+    (Tab::Processes, Text("Процессы", "Processes")),
+    (Tab::Autostart, Text("Автозагрузка", "Startup")),
+    (Tab::Locks, Text("Кто держит файл", "Locked files")),
+    (Tab::History, Text("История", "History")),
 ];
 
 impl App {
@@ -41,7 +44,7 @@ impl App {
                 true => visuals.selection.stroke.color,
                 false => visuals.text_color(),
             };
-            let label = RichText::new(title).color(color);
+            let label = RichText::new(title.get()).color(color);
             let response = ui.add(egui::Button::new(label).frame_when_inactive(false));
             if response.clicked() {
                 self.open_tab(ui.ctx(), tab);
@@ -65,12 +68,14 @@ impl App {
     pub fn admin_button(&self, ui: &mut Ui, rect: egui::Rect) {
         let waiting = self.restarting.load(Ordering::Relaxed);
         let hint = match self.is_admin {
-            true => "Программа запущена от имени администратора",
-            false => {
+            true => tr("Программа запущена от имени администратора", "Running as administrator"),
+            false => tr(
                 "Перезапустить от имени администратора. Можно будет завершать больше системных \
                  процессов и отключать автозагрузку для всех пользователей. Перетаскивание \
-                 файлов в окно работать не будет."
-            }
+                 файлов в окно работать не будет.",
+                "Restart as administrator. You will be able to end more system processes and turn \
+                 off startup items for all users. Dragging files into the window will not work.",
+            ),
         };
         let response = title::admin_tool(ui, rect, hint, self.is_admin, waiting);
         if response.clicked() && !self.is_admin && !waiting {
@@ -137,17 +142,17 @@ impl App {
         ui.horizontal(|ui| {
             let waiting = self.loader.as_ref().is_some_and(Loader::is_waiting);
             if self.autostart.is_empty() && waiting {
-                ui.label("Читаю список…");
+                ui.label(tr("Читаю список…", "Reading the list…"));
             } else {
-                ui.label(format!("Включено {on} из {}", self.autostart.len()));
+                ui.label(say!("Включено {on} из {}", "{on} of {} enabled", self.autostart.len()));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Обновить").clicked() {
+                if ui.button(tr("Обновить", "Refresh")).clicked() {
                     self.ask_autostart(ui.ctx(), None);
                 }
             });
         });
-        ui.label(RichText::new("Снятая галочка отключает запуск вместе с Windows. Сама программа не удаляется. Задания самой Windows здесь не показаны.").weak());
+        ui.label(RichText::new(tr("Снятая галочка отключает запуск вместе с Windows. Сама программа не удаляется. Задания самой Windows здесь не показаны.", "Clear a checkbox to stop a program from starting with Windows. The program itself is not removed. Windows' own tasks are not shown here.")).weak());
         ui.add_space(6.0);
 
         self.icons.set_scale(ui.ctx().pixels_per_point());
@@ -162,7 +167,7 @@ impl App {
             .column(Column::exact(130.0))
             .column(Column::exact(95.0))
             .header(24.0, |mut header| {
-                for title in ["Программа", "Что запускается", "Для кого", "Откуда"] {
+                for title in [tr("Программа", "Program"), tr("Что запускается", "What is started"), tr("Для кого", "For whom"), tr("Откуда", "Source")] {
                     header.col(|ui| {
                         ui.add(Label::new(RichText::new(title).strong()).selectable(false));
                     });
@@ -191,7 +196,7 @@ impl App {
                         let command = RichText::new(&entry.command).weak();
                         ui.add(Label::new(command).selectable(false).truncate());
                     });
-                    for text in [entry.who, entry.place] {
+                    for text in [entry.who.get(), entry.place.get()] {
                         line.col(|ui| {
                             ui.add(Label::new(text).selectable(false));
                         });
@@ -214,16 +219,20 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.add_space(120.0);
                 if self.is_admin {
-                    ui.label(RichText::new("Здесь перетаскивание не работает").size(20.0));
+                    ui.label(RichText::new(tr("Здесь перетаскивание не работает", "Drag and drop does not work here")).size(20.0));
                     ui.add_space(6.0);
-                    let text = "Windows запрещает его программам с правами администратора. \
-                                Закройте программу и запустите её как обычно.";
+                    let text = tr(
+                        "Windows запрещает его программам с правами администратора. \
+                         Закройте программу и запустите её как обычно.",
+                        "Windows blocks it for programs running as administrator. \
+                         Close the program and start it normally.",
+                    );
                     ui.label(RichText::new(text).weak());
                     return;
                 }
-                ui.label(RichText::new("Перетащите сюда файл, папку или ярлык").size(20.0));
+                ui.label(RichText::new(tr("Перетащите сюда файл, папку или ярлык", "Drop a file, folder or shortcut here")).size(20.0));
                 ui.add_space(6.0);
-                ui.label(RichText::new("Покажу, какой процесс мешает их удалить").weak());
+                ui.label(RichText::new(tr("Покажу, какой процесс мешает их удалить", "You will see which process prevents deleting it")).weak());
             });
             return;
         };
@@ -232,11 +241,11 @@ impl App {
         ui.add_space(4.0);
         let report = match &check.report {
             None => {
-                ui.label("Проверяю…");
+                ui.label(tr("Проверяю…", "Checking…"));
                 return;
             }
             Some(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Не удалось проверить: {error}"));
+                ui.colored_label(ui.visuals().error_fg_color, say!("Не удалось проверить: {error}", "Could not check: {error}"));
                 return;
             }
             Some(Ok(report)) => report,
@@ -246,13 +255,13 @@ impl App {
         let mut kill: Option<Vec<(ProcKey, String)>> = None;
         ui.horizontal(|ui| {
             let text = match report.holders.len() {
-                0 => "Свободно: ни один процесс не мешает".to_owned(),
-                n => format!("Мешают процессы: {n}"),
+                0 => tr("Свободно: ни один процесс не мешает", "Free: no process is using it").to_owned(),
+                n => say!("Мешают процессы: {n}", "Processes using it: {n}"),
             };
             ui.label(text);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                again = ui.button("Проверить снова").clicked();
-                if report.holders.len() > 1 && ui.add(kill_button("Завершить все", true)).clicked() {
+                again = ui.button(tr("Проверить снова", "Check again")).clicked();
+                if report.holders.len() > 1 && ui.add(kill_button(tr("Завершить все", "End all"), true)).clicked() {
                     kill = Some(report.holders.iter().map(|h| (h.key, holder_title(&self.names, h))).collect());
                 }
             });
@@ -274,7 +283,7 @@ impl App {
                 .column(Column::remainder().at_least(150.0).clip(true))
                 .column(Column::exact(100.0))
                 .header(24.0, |mut header| {
-                    for title in ["Процесс", "PID", "Что открыто", ""] {
+                    for title in [tr("Процесс", "Process"), "PID", tr("Что открыто", "What is open"), ""] {
                         header.col(|ui| {
                             ui.add(Label::new(RichText::new(title).strong()).selectable(false));
                         });
@@ -304,7 +313,7 @@ impl App {
                             ui.add(Label::new(RichText::new(text).weak()).selectable(false).truncate());
                         });
                         line.col(|ui| {
-                            if ui.add(kill_button("Завершить", true)).clicked() {
+                            if ui.add(kill_button(tr("Завершить", "End"), true)).clicked() {
                                 kill = Some(vec![(holder.key, holder_title(&self.names, holder))]);
                             }
                         });
@@ -315,8 +324,8 @@ impl App {
 
         if let Some(targets) = kill {
             let title = match &targets[..] {
-                [(key, name)] => format!("Завершить {name} (PID {})?", key.pid),
-                many => format!("Завершить все мешающие процессы? Всего: {}", many.len()),
+                [(key, name)] => say!("Завершить {name} (PID {})?", "End {name} (PID {})?", key.pid),
+                many => say!("Завершить все мешающие процессы? Всего: {}", "End all processes using it? Total: {}", many.len()),
             };
             self.confirm = Some(Confirm { title, targets });
         }
@@ -342,17 +351,18 @@ fn holder_title(names: &Names, holder: &Holder) -> String {
 fn notes(report: &Report) -> Vec<String> {
     let mut notes = Vec::new();
     if report.skipped > 0 {
-        notes.push(format!(
+        notes.push(say!(
             "Не удалось проверить: {}. Возможно, нужны права администратора.",
+            "Could not be checked: {}. Administrator rights may be needed.",
             report.skipped
         ));
     }
     if report.truncated {
-        notes.push(format!("Папка очень большая, проверена только часть: {}.", report.checked));
+        notes.push(say!("Папка очень большая, проверена только часть: {}.", "The folder is very large, only part of it was checked: {}.", report.checked));
     }
     if report.holders.is_empty() && report.skipped == 0 {
         notes.push(
-            "Если удалить всё равно не получается, скорее всего, не хватает прав администратора.".into(),
+            tr("Если удалить всё равно не получается, скорее всего, не хватает прав администратора.", "If it still cannot be deleted, administrator rights are probably needed.").into(),
         );
     }
     notes
@@ -362,11 +372,11 @@ fn notes(report: &Report) -> Vec<String> {
 fn opened(root: &Path, file: &Path, files: usize) -> String {
     let short = match file.strip_prefix(root) {
         Ok(inner) if !inner.as_os_str().is_empty() => inner.display().to_string(),
-        _ if file.is_dir() => "сама папка".into(),
-        _ => "сам файл".into(),
+        _ if file.is_dir() => tr("сама папка", "the folder itself").into(),
+        _ => tr("сам файл", "the file itself").into(),
     };
     match files {
         0 | 1 => short,
-        n => format!("{short} и ещё {}", n - 1),
+        n => say!("{short} и ещё {}", "{short} and {} more", n - 1),
     }
 }

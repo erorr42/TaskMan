@@ -13,6 +13,7 @@ use windows_sys::Win32::Storage::Packaging::Appx::{
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_DWORD, REG_QWORD};
 use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
 
+use crate::lang::{Text, tr};
 use crate::autostart::{Entry, Key, ONLY_YOU, Source, wide};
 
 const MODEL: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel";
@@ -51,7 +52,7 @@ pub fn list() -> Vec<Entry> {
                 file,
                 enabled: matches!(state, ENABLED | ENABLED_BY_POLICY),
                 who: ONLY_YOU,
-                place: "Store",
+                place: Text("Store", "Store"),
                 source: Source::Store(path),
             });
         }
@@ -65,7 +66,7 @@ fn state(path: &str) -> Option<u32> {
 
 pub fn set_enabled(path: &str, enabled: bool) -> Result<(), String> {
     if let Some(DISABLED_BY_POLICY | ENABLED_BY_POLICY) = state(path) {
-        return Err("это задано администратором компьютера".into());
+        return Err(tr("это задано администратором компьютера", "this is set by the computer administrator").into());
     }
     let key = Key::create(HKEY_CURRENT_USER, path)?;
     // Дополнительные отметки те же, что ставит Windows.

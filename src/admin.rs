@@ -14,6 +14,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
 
+use crate::lang::{say, tr};
 use crate::details::Token;
 use crate::sys;
 
@@ -80,8 +81,8 @@ pub fn restart(window: isize) -> Result<(), String> {
             unsafe { PostMessageW(window as HWND, WM_CLOSE, 0, 0) };
             Ok(())
         }
-        Some(ERROR_CANCELLED) => Err("Перезапуск отменён, права остались обычными".into()),
-        Some(code) => Err(format!("Не удалось перезапустить: {}", sys::describe(code))),
+        Some(ERROR_CANCELLED) => Err(tr("Перезапуск отменён, права остались обычными", "Restart cancelled, still running without administrator rights").into()),
+        Some(code) => Err(say!("Не удалось перезапустить: {}", "Could not restart: {}", sys::describe(code))),
     }
 }
 

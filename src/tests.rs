@@ -364,7 +364,7 @@ fn menu_offers_file_location() {
     let mut h = Harness::new(fake());
     h.click_with("alpha.exe", PointerButton::Secondary);
     // Такого процесса нет, поэтому Проводник в тесте не открывается.
-    h.click(OPEN_LOCATION);
+    h.click(OPEN_LOCATION.get());
     assert!(h.shows("не удалось узнать, где лежит файл"), "{:?}", h.texts);
 }
 
@@ -512,7 +512,7 @@ fn columns_are_chosen_in_menu() {
     assert!(h.shows("Acme") && h.shows("Не отвечает"));
     assert!(!h.texts.iter().any(|(t, _)| t == "PID"));
     assert!(!h.shows("900020") && h.shows("1.2%") && !h.shows("100.0 МБ"), "{:?}", h.texts);
-    assert_eq!(h.app.wanted.load(Ordering::Relaxed), WANT_GPU | WANT_STATUS);
+    assert!(h.app.shared.want_hung.load(Ordering::Relaxed));
 
     // Если спрятать столбец, по которому сортировали, порядок остаётся понятным.
     h.press("columns");
@@ -781,4 +781,144 @@ fn frame_cost() {
         }
         println!("ядра {cores}; интерфейс, сетка, рисование: {:?}", total.map(|t| t / 200));
     }
+}
+
+fn has_russian(text: &str) -> bool {
+    text.chars().any(|c| ('А'..='я').contains(&c) || c == 'ё' || c == 'Ё')
+}
+
+/// Обходит все вкладки, меню и окна по-английски и ищет непереведённое.
+#[test]
+fn english_leaves_no_russian_text() {
+    let mut h = Harness::new(fake());
+    let mut left = Vec::new();
+    let check = |h: &Harness, left: &mut Vec<String>| {
+        // На кнопке языка русское слово и должно быть.
+        let texts = h.texts.iter().map(|t| &t.0).filter(|t| has_russian(t) && *t != "Русский");
+        left.extend(texts.cloned());
+    };
+    h.click("English");
+    let title = egui::ViewportCommand::Title("Process Manager".into());
+    assert!(h.commands.contains(&title));
+    assert!(h.shows("Processes: 3") && h.shows("Processor") && h.shows("100.0 MB"), "{:?}", h.texts);
+    check(&h, &mut left);
+    for id in ["minimize", "maximize", "close", "admin", "pin", "graphs", "columns"] {
+        let at = h.ctx.read_response(egui::Id::unique(id)).unwrap().rect.center();
+        h.frame(vec![Event::PointerMoved(at)]);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        check(&h, &mut left);
+    }
+    h.press("columns");
+    assert!(h.shows("Command line"));
+    check(&h, &mut left);
+    h.press("columns");
+    h.click_with("beta.exe", PointerButton::Secondary);
+    assert!(h.shows("Freeze"));
+    check(&h, &mut left);
+    h.click("Details");
+    assert!(h.shows("Started by"));
+    check(&h, &mut left);
+    h.click("Close");
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(h.shows("Unsaved data"));
+    check(&h, &mut left);
+    h.click("Cancel");
+    for tab in ["Startup", "Locked files", "History"] {
+        h.click(tab);
+        check(&h, &mut left);
+    }
+    assert!(left.is_empty(), "{left:?}");
+
+    // Выбор сохраняется, и вернуться можно той же кнопкой.
+    assert!(h.app.prefs([900.0, 680.0]).english);
+    h.click("Русский");
+    assert!(h.shows("Процессы") && !h.app.prefs([900.0, 680.0]).english);
+}
+
+/// Настоящий процесс: останавливается из меню, показывает это в списке и просыпается обратно.
+#[test]
+fn freezes_process_from_menu() {
+    let mut child = Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let snapshot = Collector::new().sample().unwrap();
+    let list = snapshot.processes.into_iter().filter(|p| p.key.pid == child.id()).collect();
+    let mut h = Harness::new(Snapshot { processes: list, ..fake() });
+    let name = h.app.snapshot.processes[0].title.to_string();
+    h.click_with(&name, PointerButton::Secondary);
+    h.click("Заморозить");
+    let frozen = sys::tests::settled(child.id(), Status::Suspended);
+    // Столбец появляется сам, чтобы о программе не забыли.
+    let shown = h.shows("Приостановлен") && h.shows("Состояние") && h.shows("Заморожено:");
+    h.click_with(&name, PointerButton::Secondary);
+    h.click("Разморозить");
+    let awake = sys::tests::settled(child.id(), Status::Running);
+    let shown_awake = !h.shows("Приостановлен") && h.shows("Разморожено:");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!((frozen, awake), (Status::Suspended, Status::Running));
+    assert!(shown && shown_awake, "{:?}", h.texts);
+}
+
+#[test]
+fn history_shows_minute_after_click() {
+    let mut h = Harness::new(fake());
+    h.click("История");
+    assert!(h.shows("Нет данных"));
+    {
+        let mut journal = h.app.shared.journal.lock().unwrap();
+        for (minute, name, cpu) in [(1000, "game.exe", 80.0), (1001, "mail.exe", 20.0)] {
+            let mut snapshot = fake();
+            snapshot.has_rates = true;
+            snapshot.cpu = cpu;
+            snapshot.processes = vec![process(1, 0, name, cpu, 50 << 20)];
+            journal.add(&snapshot, minute);
+        }
+    }
+    h.app.titles.insert("game.exe".into(), "Игра".into());
+    h.settle();
+    assert!(h.shows("Игра") && h.shows("mail.exe") && h.shows("40.0%") && h.shows("80.0%"), "{:?}", h.texts);
+    // Последняя минута у правого края графика.
+    h.click_at(Pos2::new(890.0, 150.0), PointerButton::Primary);
+    assert!(h.shows("mail.exe") && !h.shows("Игра") && h.shows("20.0%"), "{:?}", h.texts);
+    h.click("За всё время");
+    assert!(h.shows("Игра"));
+    h.click("Память");
+    assert!(h.shows("50.0 МБ"));
+}
+
+#[test]
+fn history_tells_where_program_is() {
+    let mut h = Harness::new(fake());
+    {
+        let mut journal = h.app.shared.journal.lock().unwrap();
+        let mut snapshot = fake();
+        snapshot.processes.push(process(5, 0, "closed.exe", 50.0, 1 << 20));
+        // Файла нет, поэтому Проводник в тесте не открывается.
+        let path = |key: ProcKey| (key.pid == 5).then(|| "C:\\нет такой папки\\closed.exe".to_owned());
+        journal.learn_paths(&snapshot.processes, path);
+        journal.add(&snapshot, 1000);
+    }
+    h.click("История");
+    h.click("closed.exe");
+    assert!(h.shows("C:\\нет такой папки\\closed.exe"), "{:?}", h.texts);
+    h.click("beta.exe");
+    assert!(h.shows("Где лежит файл, неизвестно") && !h.shows("нет такой папки"));
+
+    h.click_with("closed.exe", PointerButton::Secondary);
+    // Программа закрыта: среди процессов её нет, и эта кнопка не нажимается.
+    h.click("Показать в процессах");
+    assert!(h.app.tab == Tab::History);
+    h.click_at(Pos2::new(300.0, 640.0), PointerButton::Primary);
+    h.click_with("closed.exe", PointerButton::Secondary);
+    h.click(OPEN_LOCATION.get());
+    h.wait_for("файл программы не найден");
+
+    h.click_with("beta.exe", PointerButton::Secondary);
+    h.click("Показать в процессах");
+    assert!(h.app.tab == Tab::Processes && h.shows("beta.exe") && !h.shows("alpha.exe"));
 }

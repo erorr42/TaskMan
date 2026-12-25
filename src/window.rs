@@ -208,6 +208,7 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
         for command in output.viewport_output.into_values().flat_map(|v| v.commands) {
             match command {
                 ViewportCommand::Close => self.closing = true,
+                ViewportCommand::Title(title) => open.window.set_title(&title),
                 ViewportCommand::Minimized(on) => open.window.set_minimized(on),
                 ViewportCommand::Maximized(on) => open.window.set_maximized(on),
                 ViewportCommand::WindowLevel(level) => {
