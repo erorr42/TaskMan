@@ -273,13 +273,19 @@ pub mod tests {
         let folder = Folder::new("lnk");
         let (exe, link) = (folder.0.join("цель.exe"), folder.0.join("ярлык.lnk"));
         std::fs::write(&exe, "x").unwrap();
+        // WScript.Shell в нерусской Windows не принимает русские имена, поэтому их ставит Shell.Application.
+        let plain = folder.0.join("link.lnk");
         let script = format!(
-            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Save()",
-            link.display(),
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{0}'); $s.TargetPath=$env:ComSpec; $s.Save(); \
+             $l=(New-Object -ComObject Shell.Application).NameSpace('{1}').ParseName('link.lnk').GetLink; \
+             $l.Path='{2}'; $l.Save('{0}')",
+            plain.display(),
+            folder.0.display(),
             exe.display()
         );
         let status = Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
         assert!(status.unwrap().success());
+        std::fs::rename(&plain, &link).unwrap();
         let target = shortcut::target(&link).unwrap();
         assert_eq!(target.canonicalize().unwrap(), exe.canonicalize().unwrap());
         assert!(shortcut::target(&exe).is_none());
