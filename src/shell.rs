@@ -3,7 +3,7 @@
 use crate::lang::{say, tr};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{GetLastError, HWND};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -11,9 +11,42 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+use windows_sys::Win32::UI::Shell::{
+    ILCreateFromPathW, ILFree, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    SHOpenFolderAndSelectItems, ShellExecuteExW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 const CF_UNICODETEXT: u32 = 13;
+
+/// Запускает программу или открывает файл, папку, адрес. Возвращает код ошибки Windows.
+/// Может ждать ответа пользователя о правах, поэтому не для потока окна.
+pub fn execute(window: isize, verb: &str, file: &str, arguments: &str, folder: &str) -> Option<u32> {
+    let [verb, file, arguments, folder] =
+        [verb, file, arguments, folder].map(|t| t.encode_utf16().chain([0]).collect::<Vec<u16>>());
+    let given = |text: &[u16]| if text.len() > 1 { text.as_ptr() } else { null() };
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        // Об ошибке расскажем сами.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        hwnd: window as HWND,
+        lpVerb: given(&verb),
+        lpFile: file.as_ptr(),
+        lpParameters: given(&arguments),
+        lpDirectory: given(&folder),
+        nShow: if cfg!(test) { SW_HIDE } else { SW_SHOWNORMAL },
+        ..Default::default()
+    };
+    // SAFETY: строки живы до конца вызова, COM закрывается, только если открыт.
+    unsafe {
+        let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let error = (ShellExecuteExW(&mut info) == 0).then(|| GetLastError());
+        if com >= 0 {
+            CoUninitialize();
+        }
+        error
+    }
+}
 
 /// Открывает папку в Проводнике и выделяет в ней файл. Может занять время, поэтому не для потока окна.
 pub fn show_in_folder(path: &str) -> Result<(), String> {

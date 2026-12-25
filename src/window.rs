@@ -135,8 +135,8 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
         let ours = std::mem::take(&mut self.ours);
         let Some(open) = &mut self.open else { return };
         let mut size = open.window.inner_size();
-        // У свёрнутого окна нулевой размер: рисовать нечего.
-        if size.width == 0 || size.height == 0 {
+        // У свёрнутого окна рисовать нечего, а размер у него не настоящий: запоминать его нельзя.
+        if size.width == 0 || size.height == 0 || open.window.is_minimized() == Some(true) {
             return;
         }
         // Развёрнутое окно должно помнить обычный размер, а не размер экрана.

@@ -2,21 +2,19 @@
 
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HWND, LUID};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HWND, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME,
     SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 use crate::lang::{say, tr};
 use crate::details::Token;
-use crate::sys;
+use crate::{shell, sys};
 
 /// Новая копия ждёт закрытия старой, чтобы прочитать уже сохранённые настройки.
 const AFTER: &str = "--after";
@@ -53,28 +51,8 @@ pub fn allow_system_processes() {
 /// Ждёт ответа пользователя, поэтому не для потока окна.
 pub fn restart(window: isize) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = wide(&exe.to_string_lossy());
-    let arguments = wide(&format!("{AFTER} {}", std::process::id()));
-    let verb = wide("runas");
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC,
-        hwnd: window as HWND,
-        lpVerb: verb.as_ptr(),
-        lpFile: exe.as_ptr(),
-        lpParameters: arguments.as_ptr(),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
-    // SAFETY: строки живы до конца вызова, COM закрывается, только если открыт.
-    let error = unsafe {
-        let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        let error = (ShellExecuteExW(&mut info) == 0).then(|| GetLastError());
-        if com >= 0 {
-            CoUninitialize();
-        }
-        error
-    };
+    let arguments = format!("{AFTER} {}", std::process::id());
+    let error = shell::execute(window, "runas", &exe.to_string_lossy(), &arguments, "");
     match error {
         None => {
             // SAFETY: обычная просьба закрыться, как от крестика: настройки сохранятся.
@@ -102,10 +80,6 @@ pub fn wait_for_previous(arguments: impl Iterator<Item = String>) {
 fn previous(mut arguments: impl Iterator<Item = String>) -> Option<u32> {
     arguments.find(|a| a == AFTER)?;
     arguments.next()?.parse().ok()
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain([0]).collect()
 }
 
 #[cfg(test)]

@@ -84,11 +84,11 @@ impl App {
         if response.clicked() && !self.is_admin && !waiting {
             self.restarting.store(true, Ordering::Relaxed);
             let window = self.hwnd.load(Ordering::Relaxed);
-            let (errors, waiting) = (self.errors.0.clone(), Arc::clone(&self.restarting));
+            let (answers, waiting) = (self.answers.0.clone(), Arc::clone(&self.restarting));
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
                 if let Err(error) = admin::restart(window) {
-                    let _ = errors.send(error);
+                    let _ = answers.send((false, error));
                 }
                 waiting.store(false, Ordering::Relaxed);
                 ctx.request_repaint();

@@ -13,7 +13,7 @@ consists of a single file and needs no installation.
 - **Columns:** right-click the table header to choose them: status, publisher, user, GPU load, command line and more.
 - **Control:** end a process, a group or a process with its children, change priority, open the file location.
 - **Freezing:** pause a program without closing it and let it continue later from the same point.
-- **History:** what loaded the processor, memory, disk, network and graphics card over the last 7 days, even while minimized. Right-click a program to open its folder, even after it was closed.
+- **History:** what loaded the processor, memory, disk, network and graphics card over the last 7 days, even while minimized. Right-click a program to open its folder, even after it was closed. The history can be saved as a CSV table for Excel.
 - **Details:** path, command line, user, rights and what started the process.
 - **Network:** the addresses each program is connected to and the ports it uses. If a port is busy, type its number into the search.
 - **Download and upload by program:** two columns in the list and a section in History. Needs administrator rights.
@@ -21,6 +21,8 @@ consists of a single file and needs no installation.
 - **Live graphs:** processor (total and by core), memory, disk, network and graphics card, with clock speeds and graphics card temperature.
 - **Startup:** everything that starts with Windows, including Microsoft Store apps and third-party scheduled tasks.
 - **Locked files:** drop in a file or folder that cannot be deleted to see which process is using it.
+- **Run a new task:** a program, folder, file or address, as administrator if you like. Helps when Explorer hangs or closes.
+- **Processor limit:** right-click a program to give it a limit (5 to 75%) and to choose its cores.
 - **Mini window:** a strip with processor, memory and graphics card load and its temperature, on top of games and other programs. You can add frames per second (FPS), clocks, disk and network, choose the size and transparency, and let clicks pass through. Set it up with a button in the top bar and drag it anywhere. It never takes focus from the game.
 - **Tray icon:** shows processor load while the window is minimized.
 
@@ -45,6 +47,7 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 ## Good to know
 
 - Nothing is sent to the internet. Settings are stored in `%APPDATA%\taskman\settings.txt`.
+- The processor limit is shared by the program and everything it starts, and is lifted when TaskMan closes. The choice of cores lasts until the program itself closes. Parts of Windows cannot be limited.
 - History is recorded while the program is open and kept for 7 days on this computer only, in `%APPDATA%\taskman\history`. The History tab has a button to erase it.
 - Frames per second need administrator rights. TaskMan counts the frame records Windows itself keeps and does not touch the game.
 - A frozen program stays frozen after this one is closed. Open it again to unfreeze.

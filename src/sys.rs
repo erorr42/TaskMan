@@ -20,8 +20,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount,
-    GetExitCodeProcess, GetPriorityClass, GetProcessTimes, IsProcessCritical, OpenProcess, QueryFullProcessImageNameW,
-    SetPriorityClass, TerminateProcess,
+    GetExitCodeProcess, GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, IsProcessCritical, OpenProcess, QueryFullProcessImageNameW,
+    SetPriorityClass, SetProcessAffinityMask, TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
@@ -462,7 +462,7 @@ impl Drop for Handle {
     }
 }
 
-fn last_error() -> String {
+pub fn last_error() -> String {
     // SAFETY: функция без условий.
     describe(unsafe { GetLastError() })
 }
@@ -518,6 +518,44 @@ fn is_part_of_windows(path: &str) -> bool {
     path.starts_with(&folder) && NEVER_FREEZE.contains(&name)
 }
 
+/// Ошибка, если останавливать или замедлять этот процесс опасно: это часть Windows или мы сами.
+pub fn refuse_windows(handle: &Handle, key: ProcKey) -> Result<(), String> {
+    if has_exited(handle) {
+        return Err(ALREADY_GONE.get().into());
+    }
+    if key.pid == std::process::id() {
+        return Err(tr("это сам TaskMan", "this is TaskMan itself").into());
+    }
+    if is_critical(handle)? || image_path(key).is_none_or(|p| is_part_of_windows(&p)) {
+        let text = tr(
+            "это часть Windows, без неё компьютер может зависнуть",
+            "this is a part of Windows, the computer could hang without it",
+        );
+        return Err(text.into());
+    }
+    Ok(())
+}
+
+/// Ядра, на которых работает процесс, и все, что есть: по биту на каждое.
+pub fn affinity(key: ProcKey) -> Option<(usize, usize)> {
+    let handle = Handle::open(key, 0).ok()?;
+    let (mut own, mut all) = (0, 0);
+    // SAFETY: дескриптор действителен, указатели ведут на локальные переменные.
+    let ok = unsafe { GetProcessAffinityMask(handle.0, &mut own, &mut all) } != 0;
+    // Ноль бывает у закрытых процессов и у тех, что заняли больше 64 ядер.
+    (ok && own != 0).then_some((own, all))
+}
+
+pub fn set_affinity(key: ProcKey, cores: usize) -> Result<(), String> {
+    let handle = Handle::open(key, PROCESS_SET_INFORMATION)?;
+    // SAFETY: дескриптор открыт с правом PROCESS_SET_INFORMATION.
+    if unsafe { SetProcessAffinityMask(handle.0, cores) } == 0 {
+        let error = last_error();
+        return Err(if has_exited(&handle) { ALREADY_GONE.get().into() } else { error });
+    }
+    Ok(())
+}
+
 /// Останавливает все потоки процесса или пускает их дальше. Память процесса остаётся как была.
 pub fn set_frozen(key: ProcKey, frozen: bool) -> Result<(), String> {
     if key.pid == std::process::id() {
@@ -525,15 +563,10 @@ pub fn set_frozen(key: ProcKey, frozen: bool) -> Result<(), String> {
         return Err(text.into());
     }
     let handle = Handle::open(key, PROCESS_SUSPEND_RESUME)?;
-    if has_exited(&handle) {
+    if frozen {
+        refuse_windows(&handle, key)?;
+    } else if has_exited(&handle) {
         return Err(ALREADY_GONE.get().into());
-    }
-    if frozen && (is_critical(&handle)? || image_path(key).is_none_or(|p| is_part_of_windows(&p))) {
-        let text = tr(
-            "это часть Windows, без неё компьютер может зависнуть",
-            "this is a part of Windows, the computer could hang without it",
-        );
-        return Err(text.into());
     }
     // SAFETY: дескриптор открыт с правом PROCESS_SUSPEND_RESUME.
     let status = unsafe {
@@ -618,6 +651,17 @@ fn sysnative(path: &str, windir: &str) -> String {
         }
         _ => path.to_owned(),
     }
+}
+
+#[cfg(test)]
+/// Сколько процессор работал на этот процесс, в единицах по 100 нс.
+pub fn cpu_time(handle: &Handle) -> Option<u64> {
+    let mut times = [FILETIME::default(); 4];
+    let [created, exited, kernel, user] = &mut times;
+    // SAFETY: дескриптор действителен, указатели ведут на локальные переменные.
+    let ok = unsafe { GetProcessTimes(handle.0, created, exited, kernel, user) } != 0;
+    let long = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    ok.then(|| long(&times[2]) + long(&times[3]))
 }
 
 #[cfg(test)]
@@ -789,6 +833,19 @@ pub mod tests {
         terminate(key).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(1));
         assert_eq!(terminate(key).unwrap_err(), ALREADY_GONE.get());
+    }
+
+    #[test]
+    fn chooses_cores() {
+        let mut child = Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let key = Collector::new().sample().unwrap().processes.iter().find(|p| p.key.pid == child.id()).unwrap().key;
+        let (own, all) = affinity(key).unwrap();
+        assert_eq!(own, all);
+        set_affinity(key, 1).unwrap();
+        assert_eq!(affinity(key), Some((1, all)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(set_affinity(key, 1).unwrap_err(), ALREADY_GONE.get());
     }
 
     #[test]

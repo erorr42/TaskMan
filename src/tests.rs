@@ -839,6 +839,18 @@ fn english_leaves_no_russian_text() {
     assert!(h.shows("Command line"));
     check(&h, &mut left);
     h.press("columns");
+    h.click("Run…");
+    h.settle();
+    assert!(h.shows("Run a new task"));
+    check(&h, &mut left);
+    h.click("Cancel");
+    h.app.open_limits("a".into(), vec![]);
+    h.settle();
+    assert!(h.shows("Limit a"));
+    check(&h, &mut left);
+    h.click("Cancel");
+    h.press("columns");
+    h.press("columns");
     h.click_with("beta.exe", PointerButton::Secondary);
     assert!(h.shows("Freeze"));
     check(&h, &mut left);
@@ -1035,6 +1047,68 @@ fn signature_is_shown_in_column_and_details() {
     let key = h.app.snapshot.processes[0].key;
     h.app.apply(Action::Details(key));
     h.wait_for("файл не изменён");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn new_task_is_started_from_dialog() {
+    let mut h = Harness::new(fake());
+    h.click("Запустить…");
+    h.settle();
+    assert!(h.shows("Запустить новую задачу") && h.shows("С правами администратора"));
+    // Пустую команду запускать нечего.
+    h.click("Запустить");
+    assert!(h.shows("Запустить новую задачу"));
+    h.click("Программа, папка, файл или адрес сайта");
+    h.frame(vec![Event::Text("нет-такой-программы.exe".into())]);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.wait_for("Не удалось запустить «нет-такой-программы.exe»");
+    assert!(h.app.run.is_none());
+    // Прежняя команда остаётся, а новая печатается вместо неё.
+    h.click("Запустить…");
+    h.settle();
+    assert!(h.shows("нет-такой-программы.exe"));
+    h.frame(vec![Event::Text("другая".into())]);
+    h.settle();
+    assert!(h.shows("другая") && !h.texts.iter().any(|t| t.0 == "нет-такой-программы.exe"), "{:?}", h.texts);
+    h.click("Отмена");
+    assert!(h.app.run.is_none());
+    h.app.is_admin = true;
+    h.click("Запустить…");
+    h.settle();
+    assert!(h.shows("программа получит их тоже") && !h.shows("С правами администратора"));
+}
+
+#[test]
+fn program_is_limited_from_menu() {
+    let (mut child, snapshot, _) = victim();
+    let key = snapshot.processes[0].key;
+    let mut h = Harness::new(snapshot);
+    let open = |h: &mut Harness| {
+        h.click_with("PING.EXE", PointerButton::Secondary);
+        h.click(LIMIT.get());
+        h.settle();
+        assert!(h.shows("Ограничить PING.EXE"), "{:?}", h.texts);
+    };
+    open(&mut h);
+    h.click("25%");
+    h.click("Ни одного");
+    h.click("Применить");
+    assert!(h.shows("Выберите хотя бы одно ядро"), "применилось без ядер");
+    h.click("0");
+    h.click("Применить");
+    assert!(h.shows("PING.EXE: не больше 25% процессора, ядер: 1"), "{:?}", h.texts);
+    assert_eq!(h.app.limits.get(key), Some(25));
+    assert_eq!(sys::affinity(key).map(|a| a.0), Some(1));
+    open(&mut h);
+    h.click("Без предела");
+    h.click("Все");
+    h.click("Применить");
+    assert!(h.shows("PING.EXE: предел снят, все ядра"), "{:?}", h.texts);
+    assert_eq!(h.app.limits.get(key), None);
+    open(&mut h);
+    h.click("Отмена");
     child.kill().unwrap();
     child.wait().unwrap();
 }

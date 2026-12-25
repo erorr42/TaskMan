@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 
 use crate::archive::{self, Archive, Paths};
 use crate::details::local_time;
+use crate::export::Format;
 use crate::graphs::{self, area, mark, mem_percent, speed};
 use crate::icons::IconId;
 use crate::lang::{Text, say, tr};
@@ -258,6 +259,44 @@ impl Journal {
         }
     }
 
+    /// Таблица за последние `period` минут: строка на весь компьютер и по строке на заметные программы.
+    pub fn csv(&self, period: i64, format: &Format) -> String {
+        let titles = [
+            tr("Время", "Time"), tr("Программа", "Program"), tr("Процессор, %", "Processor, %"),
+            tr("Память, %", "Memory, %"), tr("Память, МБ", "Memory, MB"), tr("Диск, %", "Disk, %"),
+            tr("Чтение и запись, МБ/с", "Read and write, MB/s"), tr("Сеть, МБ/с", "Network, MB/s"),
+            tr("Видеокарта, %", "Graphics, %"),
+        ];
+        let mut out = titles.map(|t| format.text(t)).join(&format.separator);
+        out.push_str("\r\n");
+        let last = (self.current.samples > 0).then(|| self.current.finish());
+        let Some(now) = last.as_ref().or(self.minutes.back()).map(|m| m.time) else { return out };
+        let computer = format.text(tr("Весь компьютер", "Whole computer"));
+        let names: Vec<String> = self.names.list.iter().map(|n| format.text(n)).collect();
+        for minute in self.minutes.iter().chain(&last).filter(|m| m.time > now - period) {
+            let time = format!("{} {}", date(minute.time), clock(minute.time));
+            let mut line = |name: &str, values: [Option<f32>; 7]| {
+                out.push_str(&time);
+                out.push_str(&format.separator);
+                out.push_str(name);
+                for value in values {
+                    out.push_str(&format.separator);
+                    if let Some(value) = value {
+                        out.push_str(&format.number(f64::from(value)));
+                    }
+                }
+                out.push_str("\r\n");
+            };
+            let mb = |v: f32| Some(v / 1_048_576.0);
+            let [cpu, memory, disk, net, gpu] = minute.total;
+            line(&computer, [cpu, memory, None, disk, None, net.and_then(mb), gpu]);
+            for (id, [cpu, memory, io, net, gpu]) in &minute.programs {
+                line(&names[usize::from(*id)], [Some(*cpu), None, mb(*memory), None, mb(*io), mb(*net), Some(*gpu)]);
+            }
+        }
+        out
+    }
+
     /// Общая нагрузка за последние `period` минут и программы: за всё это время или,
     /// если выбрана минута, только за неё.
     fn report(&self, metric: Metric, period: i64, chosen: Option<i64>) -> Report {
@@ -317,6 +356,10 @@ impl Journal {
     }
 }
 
+pub fn date(minute: i64) -> String {
+    local(minute).map_or_else(String::new, |t| format!("{}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay))
+}
+
 pub fn minute_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64 / 60
 }
@@ -373,7 +416,7 @@ impl App {
         ui.add_space(4.0);
 
         let History { metric, period, chosen, .. } = self.history;
-        let journal = &self.shared.journal;
+        let journal = Arc::clone(&self.shared.journal);
         let read = |chosen| {
             journal.lock().unwrap_or_else(PoisonError::into_inner).report(metric, period, chosen)
         };
@@ -418,6 +461,14 @@ impl App {
                         ui.request_repaint();
                     }
                 });
+                let hint = tr(
+                    "Сохранить историю за выбранный срок таблицей CSV для Excel",
+                    "Save the history for the chosen period as a CSV table for Excel",
+                );
+                if ui.button(tr("Сохранить…", "Save…")).on_hover_text(hint).clicked() {
+                    self.message = None;
+                    self.export_history(ui.ctx(), period);
+                }
             });
         });
         let note = match metric {
@@ -743,6 +794,26 @@ mod tests {
         journal.save(true);
         drop(journal);
         assert!(Journal::open(folder.0.clone(), 5000 + KEEP as i64).minutes.is_empty());
+    }
+
+    #[test]
+    fn table_has_whole_computer_and_programs() {
+        let mut journal = Journal::default();
+        let format = Format { separator: ";".into(), decimal: ",".into() };
+        assert_eq!(journal.csv(60, &format).lines().count(), 1);
+        for minute in [100, 200, 201] {
+            let mut s = snapshot(&[("a;b.exe", 12.5)]);
+            s.processes[0].memory = 3 << 19;
+            journal.add(&s, minute);
+        }
+        let table = journal.csv(60, &format);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 5, "{table}");
+        assert!(lines[0].starts_with("Время;Программа;Процессор, %;"));
+        assert!(lines[1].contains(";Весь компьютер;12,50;"), "{table}");
+        let time = format!("{} {}", date(201), clock(201));
+        assert!(lines[4].starts_with(&format!("{time};\"a;b.exe\";12,50;;1,50;;")), "{table}");
+        assert!(lines.iter().all(|l| l.replace("a;b", "").matches(';').count() == 8));
     }
 
     #[test]

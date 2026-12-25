@@ -4,12 +4,14 @@ mod admin;
 mod archive;
 mod autostart;
 mod details;
+mod export;
 mod feed;
 mod frames;
 mod graphs;
 mod icons;
 mod journal;
 mod lang;
+mod limits;
 mod load;
 mod locks;
 mod model;
@@ -19,6 +21,7 @@ mod network;
 mod overlay;
 mod prefs;
 mod raster;
+mod run;
 mod shell;
 mod shortcut;
 mod sign;
@@ -49,6 +52,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use feed::{Input, Output, feed};
 use graphs::{Graphs, speed};
 use journal::{History, Journal};
+use limits::{LIMIT, Limiter, Limits};
 use lang::{Text, say, tr};
 use icons::{IconId, Icons};
 use load::Meter;
@@ -321,12 +325,16 @@ enum Action {
     /// Показать, что эти процессы делают в сети.
     Connections(String, Vec<ProcKey>),
     Priority(ProcKey, u32, &'static str),
+    Limit(String, Vec<ProcKey>),
     Toggle(ProcKey),
     ToggleGroup(Arc<str>),
     /// `true` — остановить, `false` — пустить дальше.
     Freeze(String, Vec<ProcKey>, bool),
     Select(ProcKey),
 }
+
+/// Получилось ли и что об этом сказать.
+type Answer = (bool, String);
 
 struct App {
     samples: Input,
@@ -369,7 +377,12 @@ struct App {
     origins: Origins,
     network: Network,
     /// Ошибки из фоновых потоков.
-    errors: (Sender<String>, Receiver<String>),
+    /// Чем закончились дела в фоне.
+    answers: (Sender<Answer>, Receiver<Answer>),
+    limits: Limits,
+    limiter: Option<Limiter>,
+    run: Option<run::Run>,
+    last_command: String,
     /// Программа запущена с правами администратора.
     is_admin: bool,
     /// Окно уже ждёт ответа Windows о перезапуске.
@@ -441,7 +454,11 @@ impl App {
             names: Names::default(),
             origins: Origins::default(),
             network: Network::default(),
-            errors: channel(),
+            answers: channel(),
+            limits: Limits::default(),
+            limiter: None,
+            run: None,
+            last_command: String::new(),
             is_admin: false,
             restarting: Arc::default(),
             hwnd: Arc::default(),
@@ -555,8 +572,8 @@ impl App {
             self.origins.apply(&mut self.snapshot.processes);
             self.dirty = true;
         }
-        if let Ok(error) = self.errors.1.try_recv() {
-            self.message = Some((false, error));
+        if let Ok(answer) = self.answers.1.try_recv() {
+            self.message = Some(answer);
         }
         if self.dirty {
             self.dirty = false;
@@ -671,11 +688,11 @@ impl App {
                 }
             },
             Action::ShowFile(path) => {
-                let errors = self.errors.0.clone();
+                let answers = self.answers.0.clone();
                 // Проводник может открываться долго, окно ждать его не должно.
                 std::thread::spawn(move || {
                     if let Err(error) = shell::show_in_folder(&path) {
-                        let _ = errors.send(error);
+                        let _ = answers.send((false, error));
                     }
                 });
             }
@@ -686,6 +703,7 @@ impl App {
                 self.search = name;
                 self.dirty = true;
             }
+            Action::Limit(name, keys) => self.open_limits(name, keys),
             Action::Priority(key, class, label) => {
                 let name = self.title_of(key);
                 self.message = Some(match sys::set_priority(key, class) {
@@ -807,6 +825,9 @@ impl App {
                     && let Some(key) = self.selected
                 {
                     self.apply(Action::Kill(key));
+                }
+                if ui.button(run::START.get()).clicked() {
+                    self.open_run();
                 }
             });
         });
@@ -1039,6 +1060,11 @@ impl App {
                                 action = Some(Action::Freeze(p.title.to_string(), keys, !frozen));
                                 ui.close();
                             }
+                            if ui.button(LIMIT.get()).clicked() {
+                                let keys = group.members.iter().map(|&i| processes[i].key);
+                                action = Some(Action::Limit(p.title.to_string(), keys.collect()));
+                                ui.close();
+                            }
                             if ui.button(CONNECTIONS.get()).clicked() {
                                 let keys = group.members.iter().map(|&i| processes[i].key);
                                 action = Some(Action::Connections(p.title.to_string(), keys.collect()));
@@ -1089,6 +1115,10 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
+                        if ui.button(LIMIT.get()).clicked() {
+                            action = Some(Action::Limit(p.title.to_string(), vec![p.key]));
+                            ui.close();
+                        }
                         ui.menu_button(tr("Приоритет", "Priority"), |ui| {
                             let current = sys::priority(p.key);
                             for (class, label) in sys::PRIORITIES {
@@ -1205,6 +1235,8 @@ impl App {
         self.accept_dropped_file(&ctx);
         if self.confirm.is_none()
             && self.details.is_none()
+            && self.run.is_none()
+            && self.limiter.is_none()
             && self.tab == Tab::Processes
             && !ctx.egui_wants_keyboard_input()
             && let Some(key) = self.selected
@@ -1241,6 +1273,8 @@ impl App {
         }
         self.details_dialog(&ctx);
         self.confirm_dialog(&ctx);
+        self.limits_dialog(&ctx);
+        self.run_dialog(&ctx);
         drop_hint(&ctx);
     }
 }
