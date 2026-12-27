@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows_sys::Win32::System::Registry::{
@@ -337,8 +337,11 @@ impl Key {
                     &mut size,
                 )
             };
-            if code != ERROR_SUCCESS {
-                break;
+            match code {
+                ERROR_SUCCESS => {}
+                // Не поместилось огромное значение: это не команда, но за ним могут быть и другие.
+                ERROR_MORE_DATA => continue,
+                _ => break,
             }
             let text = &data[..size as usize / 2];
             let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
@@ -493,6 +496,20 @@ pub mod tests {
         assert!(!read().enabled);
         set_enabled(&read(), true).unwrap();
         assert!(read().enabled);
+    }
+
+    #[test]
+    fn huge_value_does_not_hide_others() {
+        let sandbox = Sandbox::new("huge");
+        let key = Key::create(HKEY_CURRENT_USER, &sandbox.0).unwrap();
+        let command = |text: &str| wide(text).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
+        key.set("а", REG_SZ, &command("first.exe")).unwrap();
+        key.set("б", REG_SZ, &command(&"x".repeat(70_000))).unwrap();
+        key.set("в", REG_SZ, &command("last.exe")).unwrap();
+        let mut names: Vec<_> = Key::open(HKEY_CURRENT_USER, &sandbox.0).unwrap().strings();
+        names.sort();
+        let names: Vec<_> = names.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["а", "в"]);
     }
 
     #[test]
