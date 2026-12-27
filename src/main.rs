@@ -22,6 +22,7 @@ mod network;
 mod overlay;
 mod prefs;
 mod raster;
+mod rules;
 mod run;
 mod services;
 mod shell;
@@ -68,6 +69,7 @@ use names::Names;
 use network::Network;
 use overlay::Overlay;
 use prefs::Prefs;
+use rules::{RULES, Rules, Watch, lock};
 use services::{SERVICES, Services};
 use sign::Origins;
 use sys::{Collector, ProcKey, Process, Snapshot, Status};
@@ -273,6 +275,7 @@ fn collect(
     let mut meter = Meter::new();
     let mut traffic = Traffic::start().ok();
     let mut wait = Duration::from_millis(250);
+    let (mut watch, mut sampled) = (Watch::default(), Instant::now());
     loop {
         match wake.recv_timeout(wait) {
             Ok(()) => std::thread::sleep(Duration::from_millis(250)),
@@ -285,6 +288,7 @@ fn collect(
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
             meter.gpu_by_process(&mut snapshot.processes);
+            lock(&shared.rules).apply(&snapshot.processes, &shared.limits);
             if let Some(traffic) = &mut traffic {
                 traffic.split(&mut snapshot.processes);
                 traffic.watch_frames(shared.overlay.wants_fps());
@@ -311,6 +315,12 @@ fn collect(
             let _ = tray.set(new);
         }
         if let (Some(tray), Ok(snapshot)) = (tray.get(), &sample) {
+            let alert = lock(&shared.rules).alert.clone();
+            let passed = std::mem::replace(&mut sampled, Instant::now()).elapsed().as_secs_f32();
+            for (name, load) in watch.step(&snapshot.processes, &alert, passed) {
+                let (title, text) = rules::notice(&name, load, &alert);
+                tray.notify(title, text);
+            }
             tray.update(snapshot);
         }
         if let Ok(snapshot) = &sample
@@ -337,6 +347,8 @@ struct Shared {
     want_hung: Arc<AtomicBool>,
     journal: Arc<Mutex<Journal>>,
     overlay: Arc<Overlay>,
+    rules: Arc<Mutex<Rules>>,
+    limits: Arc<Mutex<Limits>>,
 }
 
 struct Confirm {
@@ -359,6 +371,8 @@ enum Action {
     /// Показать службы, которые работают в этих процессах.
     Services(String, Vec<ProcKey>),
     Priority(ProcKey, u32, &'static str),
+    /// Запомнить нынешний приоритет для этой программы или забыть его.
+    Always(ProcKey, bool),
     Limit(String, Vec<ProcKey>),
     Toggle(ProcKey),
     ToggleGroup(Arc<str>),
@@ -420,8 +434,9 @@ struct App {
     services: Services,
     /// Чем закончились дела в фоне.
     answers: (Sender<Answer>, Receiver<Answer>),
-    limits: Limits,
     limiter: Option<Limiter>,
+    /// Открыто окошко с правилами.
+    show_rules: bool,
     run: Option<run::Run>,
     last_command: String,
     /// Программа запущена с правами администратора.
@@ -500,8 +515,8 @@ impl App {
             network: Network::default(),
             services: Services::default(),
             answers: channel(),
-            limits: Limits::default(),
             limiter: None,
+            show_rules: false,
             run: None,
             last_command: String::new(),
             is_admin: false,
@@ -530,6 +545,11 @@ impl App {
         self.shared.overlay.set_look(prefs.overlay_look.clone());
         self.shared.overlay.set(prefs.overlay);
         lang::set_english(prefs.english);
+        {
+            let mut rules = self.rules();
+            rules.list.clone_from(&prefs.rules);
+            rules.alert = prefs.alert.clone();
+        }
         self.dirty = true;
     }
 
@@ -556,6 +576,10 @@ impl App {
     }
 
     fn prefs(&self, size: [f64; 2]) -> Prefs {
+        let (rules, alert) = {
+            let rules = self.rules();
+            (rules.list.clone(), rules.alert.clone())
+        };
         Prefs {
             size,
             maximized: false,
@@ -571,6 +595,8 @@ impl App {
             overlay_place: self.shared.overlay.place(),
             overlay_look: self.shared.overlay.look(),
             english: lang::is_english(),
+            rules,
+            alert,
         }
     }
 
@@ -769,12 +795,20 @@ impl App {
                 self.dirty = true;
             }
             Action::Limit(name, keys) => self.open_limits(name, keys),
+            Action::Always(key, on) => self.remember_priority(key, on),
             Action::Priority(key, class, label) => {
                 let name = self.title_of(key);
                 self.message = Some(match sys::set_priority(key, class) {
                     Ok(()) => (true, say!("{name}: приоритет «{label}»", "{name}: priority set to {label}")),
                     Err(e) => (false, format!("{name}: {e}")),
                 });
+                // Выбор запоминается: значит, и дальше нужен новый приоритет, а не прежний.
+                if let Some(program) = self.program_of(key) {
+                    let mut rules = self.rules();
+                    if rules.get(&program).is_some_and(|rule| rule.priority.is_some()) {
+                        rules.change(&program, |rule| rule.priority = Some(class));
+                    }
+                }
             }
         }
     }
@@ -893,6 +927,9 @@ impl App {
                 if ui.button(run::START.get()).clicked() {
                     self.open_run();
                 }
+                if ui.button(RULES.get()).clicked() {
+                    self.show_rules = true;
+                }
             });
         });
         ui.add_space(4.0);
@@ -929,6 +966,7 @@ impl App {
 
     fn table(&mut self, ui: &mut Ui) {
         let mut action = None;
+        let rules = self.rules().list.clone();
         self.icons.set_scale(ui.ctx().pixels_per_point());
         let icons = &self.icons;
         let motion = &mut self.motion;
@@ -1213,6 +1251,13 @@ impl App {
                                     ui.close();
                                 }
                             }
+                            ui.separator();
+                            let program = model::group_key(&p.name);
+                            let mut always = rules.iter().any(|r| r.program == program && r.priority.is_some());
+                            if ui.checkbox(&mut always, tr("При каждом запуске", "Every time it starts")).changed() {
+                                action = Some(Action::Always(p.key, always));
+                                ui.close();
+                            }
                         });
                     });
                 });
@@ -1404,6 +1449,7 @@ impl App {
             && self.details.is_none()
             && self.run.is_none()
             && self.limiter.is_none()
+            && !self.show_rules
             && self.tab == Tab::Processes
             && !ctx.egui_wants_keyboard_input()
         {
@@ -1438,6 +1484,7 @@ impl App {
         self.confirm_dialog(&ctx);
         self.service_dialog(&ctx);
         self.limits_dialog(&ctx);
+        self.rules_dialog(&ctx);
         self.run_dialog(&ctx);
         drop_hint(&ctx);
     }

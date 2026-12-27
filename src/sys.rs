@@ -428,6 +428,9 @@ fn memory_status() -> (u64, u64) {
 
 pub struct Handle(pub HANDLE);
 
+// SAFETY: дескриптор процесса или задания принадлежит всей программе, а не потоку.
+unsafe impl Send for Handle {}
+
 impl Handle {
     /// Открывает процесс и убеждается, что PID не достался другому процессу.
     pub fn open(key: ProcKey, access: u32) -> Result<Self, String> {

@@ -972,6 +972,14 @@ fn english_leaves_no_russian_text() {
     assert!(h.shows("Limit a"));
     check(&h, &mut left);
     h.click("Cancel");
+    h.click("Rules…");
+    assert!(h.shows("There are no rules yet") && h.shows("Warn about"));
+    check(&h, &mut left);
+    h.app.rules().list = vec![rules::Rule::parse("beta.exe|25|3|32").unwrap()];
+    h.settle();
+    assert!(h.shows("no more than 25% of the processor, cores: 2, priority: Normal"), "{:?}", h.texts);
+    check(&h, &mut left);
+    h.click("Close");
     h.press("columns");
     h.press("columns");
     h.click_with("beta.exe", PointerButton::Secondary);
@@ -1222,16 +1230,41 @@ fn program_is_limited_from_menu() {
     h.click("0");
     h.click("Применить");
     assert!(h.shows("PING.EXE: не больше 25% процессора, ядер: 1"), "{:?}", h.texts);
-    assert_eq!(h.app.limits.get(key), Some(25));
+    assert_eq!(lock(&h.app.shared.limits).get(key), Some(25));
     assert_eq!(sys::affinity(key).map(|a| a.0), Some(1));
     open(&mut h);
     h.click("Без предела");
     h.click("Все");
     h.click("Применить");
     assert!(h.shows("PING.EXE: предел снят, все ядра"), "{:?}", h.texts);
-    assert_eq!(h.app.limits.get(key), None);
+    assert_eq!(lock(&h.app.shared.limits).get(key), None);
+
+    // Правило: сохраняется, видно в списке и снимается вместе с пределом.
     open(&mut h);
-    h.click("Отмена");
+    h.click("10%");
+    h.click("Так же при каждом запуске ping.exe");
+    h.click("Применить");
+    assert!(h.shows("не больше 10% процессора, так будет при каждом запуске"), "{:?}", h.texts);
+    assert_eq!(h.app.prefs([900.0, 680.0]).rules[0].percent, Some(10));
+    // Приоритет запоминается отдельно и дальше меняется вместе с выбором.
+    h.click_with("PING.EXE", PointerButton::Secondary);
+    h.click("Приоритет");
+    h.click("При каждом запуске");
+    assert_eq!(h.app.rules().list[0].priority, sys::priority(key));
+    h.app.apply(Action::Priority(key, sys::PRIORITIES[3].0, "ниже"));
+    assert_eq!(h.app.rules().list[0].priority, Some(sys::PRIORITIES[3].0));
+    h.click("Правила…");
+    assert!(h.shows("ping.exe") && h.shows("не больше 10% процессора, приоритет"), "{:?}", h.texts);
+    h.click("Удалить");
+    assert!(h.shows("Правил пока нет") && h.app.rules().list.is_empty());
+    assert_eq!(lock(&h.app.shared.limits).get(key), None);
+    h.click("Предупреждать о долгой нагрузке");
+    h.click("25%");
+    h.click("1");
+    let alert = h.app.prefs([900.0, 680.0]).alert;
+    assert_eq!((alert.on, alert.load, alert.minutes), (true, 25, 1));
+    h.click("Закрыть");
+    assert!(!h.app.show_rules);
     child.kill().unwrap();
     child.wait().unwrap();
 }
