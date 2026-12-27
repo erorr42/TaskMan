@@ -62,7 +62,7 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 - The processor limit is shared by the program and everything it starts, and is lifted when TaskMan closes. The choice of cores lasts until the program itself closes. Parts of Windows cannot be limited.
 - Rules and warnings work while TaskMan is open, even when minimized. A rule finds a program by its file name.
 - A service cannot be stopped while other running services need it: TaskMan names them but does not stop them itself.
-- The launch log is not written to the disk and disappears when TaskMan closes. The list is normally checked once a second, so shorter launches are visible only with “Catch launches shorter than a second” turned on.
+- The launch log is not written to the disk and disappears when TaskMan closes. The list is normally checked once a second, so shorter launches are visible only with “Catch launches shorter than a second” turned on. What lives for less than 0.2 seconds may be missed even then.
 - TaskMan tells about a new startup item within a few minutes. The items it already knows are in `%APPDATA%\taskman\startup.txt`.
 - History is recorded while the program is open and kept for 7 days on this computer only, in `%APPDATA%\taskman\history`. The History tab has a button to erase it.
 - Frames per second need administrator rights. TaskMan counts the frame records Windows itself keeps and does not touch the game.
