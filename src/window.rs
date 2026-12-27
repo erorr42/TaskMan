@@ -23,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::error::OsError;
 use winit::event::{KeyEvent, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -61,6 +62,8 @@ struct Runner<F> {
     settings: Settings,
     ctx: egui::Context,
     on_open: Option<Box<dyn FnOnce(isize)>>,
+    /// Почему окно не открылось.
+    failed: Option<OsError>,
     ui: F,
     open: Option<Open>,
     deadline: Option<Instant>,
@@ -92,7 +95,7 @@ pub fn run(
     ctx: egui::Context,
     on_open: impl FnOnce(isize) + 'static,
     ui: impl FnMut(&mut egui::Ui),
-) -> Result<([f64; 2], bool), winit::error::EventLoopError> {
+) -> Result<([f64; 2], bool), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<Repaint>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     ctx.set_request_repaint_callback(move |info| {
@@ -104,6 +107,7 @@ pub fn run(
         settings,
         ctx,
         on_open: Some(Box::new(on_open)),
+        failed: None,
         ui,
         open: None,
         deadline: None,
@@ -114,6 +118,9 @@ pub fn run(
         closing: false,
     };
     event_loop.run_app(&mut runner)?;
+    if let Some(error) = runner.failed {
+        return Err(error.into());
+    }
     Ok((runner.settings.size, runner.settings.maximized))
 }
 
@@ -256,9 +263,8 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => window,
             Err(error) => {
-                eprintln!("Не удалось создать окно: {error}");
-                event_loop.exit();
-                return;
+                self.failed = Some(error);
+                return event_loop.exit();
             }
         };
         let hwnd = match window.window_handle().map(|h| h.as_raw()) {

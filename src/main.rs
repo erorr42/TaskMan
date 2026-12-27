@@ -3,6 +3,7 @@
 mod admin;
 mod archive;
 mod autostart;
+mod crash;
 mod details;
 mod export;
 mod feed;
@@ -35,6 +36,7 @@ mod tray;
 mod window;
 
 use std::collections::{HashMap, HashSet};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -132,7 +134,19 @@ fn window_title(is_admin: bool) -> &'static str {
     }
 }
 
-fn main() -> Result<(), winit::error::EventLoopError> {
+fn main() -> ExitCode {
+    let log = prefs::path().map(|file| file.with_file_name("crash.log"));
+    crash::watch("TaskMan", log, traffic::stop);
+    match work() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            crash::tell(&say!("Не удалось открыть окно: {error}", "Could not open the window: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn work() -> Result<(), Box<dyn std::error::Error>> {
     admin::wait_for_previous(std::env::args());
     let is_admin = admin::is_admin();
     if is_admin {
