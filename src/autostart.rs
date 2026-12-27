@@ -55,7 +55,7 @@ impl Root {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Entry {
     pub name: String,
     pub command: String,
@@ -68,8 +68,21 @@ pub struct Entry {
     pub source: Source,
 }
 
+impl Entry {
+    /// По этой строке запись узнают между запусками. Команды здесь нет: после обновления
+    /// программы она часто другая.
+    pub fn id(&self) -> String {
+        let id = match &self.source {
+            Source::Approved { root, key, name } => format!("{root:?}|{key}|{name}"),
+            Source::Store(path) => format!("Store|{path}"),
+            Source::Task(path) => format!("Task|{path}"),
+        };
+        id.replace(['\r', '\n'], " ")
+    }
+}
+
 /// Где меняется отметка о включении.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Source {
     /// Раздел `StartupApproved` и имя записи в нём.
     Approved { root: Root, key: String, name: String },
@@ -138,7 +151,7 @@ fn toggle(entry: &Entry, enabled: bool) -> (bool, String) {
 }
 
 /// Все записи и ошибка, если часть их прочитать не удалось.
-fn list() -> (Vec<Entry>, Option<String>) {
+pub fn list() -> (Vec<Entry>, Option<String>) {
     const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN32: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
     let mut entries = Vec::new();

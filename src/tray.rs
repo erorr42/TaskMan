@@ -3,6 +3,7 @@
 //! Живёт в своём потоке со своим невидимым окном: туда Windows присылает щелчки по значку.
 
 use std::cell::{Cell, OnceCell};
+use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -51,8 +52,8 @@ const OVERLAY: usize = 3;
 struct Status {
     cpu: u32,
     tip: String,
-    /// Заголовок и текст уведомления, которое ещё не показано.
-    notice: Option<(String, String)>,
+    /// Заголовки и тексты уведомлений, которые ещё не показаны.
+    notices: VecDeque<(String, String)>,
 }
 
 /// Сколько значок остаётся ради уведомления, если окно не свёрнуто. Без значка исчезло бы и оно.
@@ -104,7 +105,7 @@ impl Tray {
 
     /// Уведомление Windows. Появится вместе со следующими цифрами.
     pub fn notify(&self, title: String, text: String) {
-        self.status.lock().unwrap_or_else(PoisonError::into_inner).notice = Some((title, text));
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).notices.push_back((title, text));
     }
 
     /// Без этого после выхода значок висел бы возле часов, пока на него не наведут мышь.
@@ -230,7 +231,7 @@ impl State {
     }
 
     fn show(&self, window: HWND, visible: bool) {
-        let notice = self.status.lock().unwrap_or_else(PoisonError::into_inner).notice.take();
+        let notice = self.status.lock().unwrap_or_else(PoisonError::into_inner).notices.pop_front();
         if notice.is_some() {
             self.noticed.set(Some(Instant::now()));
         }
