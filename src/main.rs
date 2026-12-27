@@ -139,7 +139,10 @@ fn window_title(is_admin: bool) -> &'static str {
 
 fn main() -> ExitCode {
     let log = prefs::path().map(|file| file.with_file_name("crash.log"));
-    crash::watch("TaskMan", log, traffic::stop);
+    crash::watch("TaskMan", log, || {
+        limits::lift();
+        traffic::stop();
+    });
     match work() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
