@@ -36,6 +36,7 @@ mod tasks;
 mod title;
 mod traffic;
 mod tray;
+mod update;
 mod window;
 
 use std::cell::RefCell;
@@ -76,7 +77,10 @@ use sys::{Collector, ProcKey, Process, Snapshot, Status};
 use tabs::Tab;
 use traffic::Traffic;
 use tray::Tray;
+use update::Update;
 
+/// Откуда узнавать о новых версиях.
+const REPO: &str = "erorr42/TaskMan";
 const INTERVAL: Duration = Duration::from_secs(1);
 const ACCENT: Color32 = Color32::from_rgb(56, 142, 222);
 const HEAT_COLOR: Color32 = Color32::from_rgb(240, 130, 20);
@@ -435,6 +439,7 @@ struct App {
     /// Чем закончились дела в фоне.
     answers: (Sender<Answer>, Receiver<Answer>),
     limiter: Option<Limiter>,
+    update: Update,
     /// Открыто окошко с правилами.
     show_rules: bool,
     run: Option<run::Run>,
@@ -516,6 +521,7 @@ impl App {
             services: Services::default(),
             answers: channel(),
             limiter: None,
+            update: Update::new(REPO),
             show_rules: false,
             run: None,
             last_command: String::new(),
@@ -636,7 +642,7 @@ impl App {
             }
         }
         self.receive_autostart();
-        if let Some(message) = self.services.receive() {
+        if let Some(message) = self.services.receive().or_else(|| self.update.receive()) {
             self.message = Some(message);
         }
         self.icons.receive();
@@ -947,6 +953,14 @@ impl App {
                 let other = tr("English", "Русский");
                 if ui.add(egui::Button::new(other).small().frame_when_inactive(false)).clicked() {
                     self.set_language(ui.ctx(), !lang::is_english());
+                }
+                if let Some(page) = self.update.button(ui) {
+                    let answers = self.answers.0.clone();
+                    std::thread::spawn(move || {
+                        if let Some(code) = shell::execute(0, "", &page, "", "") {
+                            let _ = answers.send((false, sys::describe(code)));
+                        }
+                    });
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some((ok, text)) = &self.message {
