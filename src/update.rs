@@ -49,7 +49,8 @@ impl Update {
 
     /// Номер версии, он же кнопка проверки. Когда нашлась новая — кнопка ведёт к ней:
     /// возвращается адрес, который нужно открыть в браузере.
-    pub fn button(&mut self, ui: &mut Ui) -> Option<String> {
+    /// `alone` — кнопка стоит там, где без подписи её не узнать.
+    pub fn button(&mut self, ui: &mut Ui, alone: bool) -> Option<String> {
         let (title, hint) = match &self.new {
             Some(tag) => (
                 say!("Скачать {tag}", "Get {tag}"),
@@ -57,14 +58,18 @@ impl Update {
             ),
             None if self.waiting.is_some() => (tr("Проверяю…", "Checking…").to_owned(), ""),
             None => (
-                say!("Версия {VERSION}", "Version {VERSION}"),
+                match alone {
+                    true => say!("Проверить новую версию (сейчас {VERSION})", "Check for a new version (now {VERSION})"),
+                    false => say!("Версия {VERSION}", "Version {VERSION}"),
+                },
                 tr(
                     "Проверить, нет ли новой версии. Программа спросит об этом GitHub, сама она в интернет не выходит.",
                     "Check for a new version. The program will ask GitHub; it never goes online by itself.",
                 ),
             ),
         };
-        let button = egui::Button::new(title).small().frame_when_inactive(self.new.is_some());
+        let button = egui::Button::new(title).frame_when_inactive(alone || self.new.is_some());
+        let button = if alone { button } else { button.small() };
         let response = ui.add_enabled(self.waiting.is_none(), button).on_hover_text(hint);
         if response.clicked() {
             if self.new.is_some() {

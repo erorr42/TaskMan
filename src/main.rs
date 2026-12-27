@@ -954,7 +954,7 @@ impl App {
                 if ui.add(egui::Button::new(other).small().frame_when_inactive(false)).clicked() {
                     self.set_language(ui.ctx(), !lang::is_english());
                 }
-                if let Some(page) = self.update.button(ui) {
+                if let Some(page) = self.update.button(ui, false) {
                     let answers = self.answers.0.clone();
                     std::thread::spawn(move || {
                         if let Some(code) = shell::execute(0, "", &page, "", "") {
