@@ -6,7 +6,8 @@ use crate::lang;
 use crate::model::{Mode, SortBy};
 use crate::overlay::{ITEMS, Item, Look, MAX_TRANSPARENCY, SIZES};
 
-pub const MIN_SIZE: [f64; 2] = [824.0, 400.0];
+/// Уже вкладки не поместились бы рядом с кнопками.
+pub const MIN_SIZE: [f64; 2] = [890.0, 400.0];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
@@ -31,7 +32,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            size: [900.0, 680.0],
+            size: [980.0, 680.0],
             maximized: false,
             sort: SortBy::Cpu,
             descending: true,

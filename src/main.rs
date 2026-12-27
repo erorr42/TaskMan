@@ -23,6 +23,7 @@ mod overlay;
 mod prefs;
 mod raster;
 mod run;
+mod services;
 mod shell;
 mod shortcut;
 mod sign;
@@ -67,6 +68,7 @@ use names::Names;
 use network::Network;
 use overlay::Overlay;
 use prefs::Prefs;
+use services::{SERVICES, Services};
 use sign::Origins;
 use sys::{Collector, ProcKey, Process, Snapshot, Status};
 use tabs::Tab;
@@ -354,10 +356,13 @@ enum Action {
     Details(ProcKey),
     /// Показать, что эти процессы делают в сети.
     Connections(String, Vec<ProcKey>),
+    /// Показать службы, которые работают в этих процессах.
+    Services(String, Vec<ProcKey>),
     Priority(ProcKey, u32, &'static str),
     Limit(String, Vec<ProcKey>),
     Toggle(ProcKey),
     ToggleGroup(Arc<str>),
+    SelectGroup(Arc<str>),
     /// `true` — остановить, `false` — пустить дальше.
     Freeze(String, Vec<ProcKey>, bool),
     Select(ProcKey),
@@ -399,6 +404,12 @@ struct App {
     collapsed: HashSet<ProcKey>,
     expanded: HashSet<Arc<str>>,
     selected: Option<ProcKey>,
+    /// Выделена строка группы. Процесс тогда не выделен.
+    selected_group: Option<Arc<str>>,
+    /// Строка, до которой нужно прокрутить список.
+    scroll_to: Option<usize>,
+    /// Сколько строк помещается в окне.
+    page: usize,
     path: Option<String>,
     confirm: Option<Confirm>,
     message: Option<(bool, String)>,
@@ -406,7 +417,7 @@ struct App {
     names: Names,
     origins: Origins,
     network: Network,
-    /// Ошибки из фоновых потоков.
+    services: Services,
     /// Чем закончились дела в фоне.
     answers: (Sender<Answer>, Receiver<Answer>),
     limits: Limits,
@@ -477,6 +488,9 @@ impl App {
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             selected: None,
+            selected_group: None,
+            scroll_to: None,
+            page: 1,
             path: None,
             confirm: None,
             message: None,
@@ -484,6 +498,7 @@ impl App {
             names: Names::default(),
             origins: Origins::default(),
             network: Network::default(),
+            services: Services::default(),
             answers: channel(),
             limits: Limits::default(),
             limiter: None,
@@ -585,6 +600,9 @@ impl App {
                     if self.tab == Tab::Network {
                         self.network.refresh();
                     }
+                    if self.tab == Tab::Services {
+                        self.services.refresh(ctx);
+                    }
                     self.learn_titles();
                     self.dirty = true;
                 }
@@ -592,6 +610,9 @@ impl App {
             }
         }
         self.receive_autostart();
+        if let Some(message) = self.services.receive() {
+            self.message = Some(message);
+        }
         self.icons.receive();
         if self.names.receive() {
             self.names.apply(&mut self.snapshot.processes);
@@ -623,6 +644,10 @@ impl App {
                     expanded: &self.expanded,
                 },
             );
+            // Группа могла закрыться, распасться или не пройти поиск.
+            if self.selected_group.as_ref().is_some_and(|name| !self.rows.groups.iter().any(|g| model::group_key(&g.total.name) == *name)) {
+                self.selected_group = None;
+            }
             self.motion.update(&self.rows, list, self.now);
         }
     }
@@ -649,8 +674,14 @@ impl App {
             Action::Select(key) => {
                 if self.selected != Some(key) {
                     self.selected = Some(key);
+                    self.selected_group = None;
                     self.path = sys::image_path(key);
                 }
+            }
+            Action::SelectGroup(name) => {
+                self.selected = None;
+                self.path = None;
+                self.selected_group = Some(name);
             }
             Action::Toggle(key) => {
                 if !self.collapsed.remove(&key) {
@@ -659,6 +690,7 @@ impl App {
                 self.dirty = true;
             }
             Action::ToggleGroup(name) => {
+                self.selected_group = Some(Arc::clone(&name));
                 if self.expanded.remove(&name) {
                     // Выделение не должно оставаться на строке, которую уже не видно.
                     if self
@@ -669,6 +701,8 @@ impl App {
                         self.path = None;
                     }
                 } else {
+                    self.selected = None;
+                    self.path = None;
                     self.expanded.insert(name);
                 }
                 self.dirty = true;
@@ -710,6 +744,7 @@ impl App {
                 self.show_details = Some(key);
             }
             Action::Connections(name, keys) => self.show_connections(name, &keys),
+            Action::Services(name, keys) => self.show_services(name, &keys),
             Action::OpenLocation(key) => match sys::image_path(key) {
                 Some(path) => self.apply(Action::ShowFile(path)),
                 None => {
@@ -850,11 +885,10 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = kill_button(tr("Завершить процесс", "End process"), self.selected.is_some());
-                if ui.add_enabled(self.selected.is_some(), button).clicked()
-                    && let Some(key) = self.selected
-                {
-                    self.apply(Action::Kill(key));
+                let ready = self.selected.is_some() || self.selected_group.is_some();
+                let button = kill_button(tr("Завершить процесс", "End process"), ready);
+                if ui.add_enabled(ready, button).clicked() {
+                    self.kill_selected();
                 }
                 if ui.button(run::START.get()).clicked() {
                     self.open_run();
@@ -906,6 +940,10 @@ impl App {
         let grouped = self.mode == Mode::Groups;
         let mem_total = self.snapshot.mem_total.max(1) as f32;
         let (selected, collapsed, expanded) = (self.selected, &self.collapsed, &self.expanded);
+        let selected_group = self.selected_group.as_ref();
+        let manager = services::manager(processes);
+        let scroll_to = self.scroll_to.take();
+        self.page = ((ui.available_height() - 24.0) / 30.0).max(1.0) as usize;
         let (sort, descending) = (self.sort, self.descending);
         let (columns, memory_percent) = (&self.columns, self.memory_percent);
         let mut choose_columns = false;
@@ -928,6 +966,9 @@ impl App {
                 SortBy::Name => Column::remainder().at_least(MIN_NAME).clip(true),
                 _ => Column::exact(width(column)).clip(is_text(column)),
             });
+        }
+        if let Some(row) = scroll_to {
+            table = table.scroll_to_row(row, None);
         }
         table
             .header(24.0, |mut header| {
@@ -978,7 +1019,10 @@ impl App {
                         heat(p.gpu.unwrap_or(0.0) / 100.0),
                     ];
                     let [cpu_heat, memory_heat, gpu_heat] = motion.heat(id, targets, passed, moving);
-                    let is_selected = group.is_none() && selected == Some(p.key);
+                    let is_selected = match group {
+                        Some(_) => selected_group == Some(&model::group_key(&p.name)),
+                        None => selected == Some(p.key),
+                    };
                     line.set_selected(is_selected);
                     line.col(|ui| {
                         ui.multiply_opacity(opacity);
@@ -1100,6 +1144,13 @@ impl App {
                                 action = Some(Action::Connections(p.title.to_string(), keys.collect()));
                                 ui.close();
                             }
+                            let mut hosts = group.members.iter().map(|&i| &processes[i]).peekable();
+                            if hosts.peek().is_some_and(|p| services::is_host(p, manager))
+                                && ui.button(SERVICES.get()).clicked()
+                            {
+                                action = Some(Action::Services(p.title.to_string(), hosts.map(|p| p.key).collect()));
+                                ui.close();
+                            }
                             if ui.button(OPEN_LOCATION.get()).clicked() {
                                 action = Some(Action::OpenLocation(p.key));
                                 ui.close();
@@ -1119,6 +1170,10 @@ impl App {
                         }
                         if ui.button(CONNECTIONS.get()).clicked() {
                             action = Some(Action::Connections(p.title.to_string(), vec![p.key]));
+                            ui.close();
+                        }
+                        if services::is_host(p, manager) && ui.button(SERVICES.get()).clicked() {
+                            action = Some(Action::Services(p.title.to_string(), vec![p.key]));
                             ui.close();
                         }
                         ui.separator();
@@ -1251,6 +1306,88 @@ impl App {
         self.moving = self.animate && focused;
     }
 
+    fn kill_selected(&mut self) {
+        if let Some(key) = self.selected {
+            self.apply(Action::Kill(key));
+        } else if let Some(group) = self.find_group() {
+            let list = &self.snapshot.processes;
+            let keys = group.members.iter().map(|&i| list[i].key).collect();
+            self.apply(Action::KillGroup(group.total.title.to_string(), keys));
+        }
+    }
+
+    fn find_group(&self) -> Option<&model::Group> {
+        let name = self.selected_group.as_ref()?;
+        self.rows.groups.iter().find(|g| model::group_key(&g.total.name) == *name)
+    }
+
+    /// Управление списком процессов с клавиатуры.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        if pressed(Key::Delete) {
+            self.kill_selected();
+            return;
+        }
+        let rows = &self.rows.rows;
+        let list = &self.snapshot.processes;
+        let key_of = |row: &model::Row| model::group_key(&self.rows.groups[row.index].total.name);
+        let at = rows.iter().position(|row| match row.is_group {
+            true => self.selected_group.as_ref() == Some(&key_of(row)),
+            false => self.selected == Some(list[row.index].key),
+        });
+        if let Some(at) = at {
+            let row = rows[at];
+            let is_open = match row.is_group {
+                true => self.expanded.contains(&key_of(&row)),
+                false => row.has_children && !self.collapsed.contains(&list[row.index].key),
+            };
+            let toggle = match row.is_group {
+                true => Action::ToggleGroup(key_of(&row)),
+                false => Action::Toggle(list[row.index].key),
+            };
+            if pressed(Key::Enter) {
+                self.apply(if row.is_group { toggle } else { Action::Details(list[row.index].key) });
+                return;
+            }
+            if pressed(Key::ArrowRight) && row.has_children && !is_open
+                || pressed(Key::ArrowLeft) && is_open
+            {
+                self.apply(toggle);
+                return;
+            }
+            // Из закрытой ветки или из процесса — к тому, внутри чего он лежит.
+            if pressed(Key::ArrowLeft) {
+                if let Some(up) = rows[..at].iter().rposition(|r| r.depth < row.depth) {
+                    self.select_row(up);
+                }
+                return;
+            }
+        }
+        let next = match at {
+            _ if pressed(Key::Home) => 0,
+            _ if pressed(Key::End) => usize::MAX,
+            None if pressed(Key::ArrowDown) || pressed(Key::ArrowUp) => 0,
+            Some(at) if pressed(Key::ArrowDown) => at + 1,
+            Some(at) if pressed(Key::ArrowUp) => at.saturating_sub(1),
+            at if pressed(Key::PageDown) => at.unwrap_or(0) + self.page,
+            at if pressed(Key::PageUp) => at.unwrap_or(0).saturating_sub(self.page),
+            _ => return,
+        };
+        if let Some(last) = rows.len().checked_sub(1) {
+            self.select_row(next.min(last));
+        }
+    }
+
+    fn select_row(&mut self, at: usize) {
+        let row = self.rows.rows[at];
+        self.message = None;
+        self.scroll_to = Some(at);
+        self.apply(match row.is_group {
+            true => Action::SelectGroup(model::group_key(&self.rows.groups[row.index].total.name)),
+            false => Action::Select(self.snapshot.processes[row.index].key),
+        });
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
@@ -1269,13 +1406,8 @@ impl App {
             && self.limiter.is_none()
             && self.tab == Tab::Processes
             && !ctx.egui_wants_keyboard_input()
-            && let Some(key) = self.selected
         {
-            if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                self.apply(Action::Kill(key));
-            } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                self.apply(Action::Details(key));
-            }
+            self.keys(&ctx);
         }
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(0.0);
         egui::Panel::top("tabs").frame(frame).show(ui, |ui| self.title_bar(ui));
@@ -1293,6 +1425,7 @@ impl App {
             match self.tab {
                 Tab::Processes => self.table(ui),
                 Tab::Network => self.network_tab(ui),
+                Tab::Services => self.services_tab(ui),
                 Tab::Autostart => self.autostart_tab(ui),
                 Tab::Locks => self.locks_tab(ui),
                 Tab::History => self.history_tab(ui),
@@ -1303,6 +1436,7 @@ impl App {
         }
         self.details_dialog(&ctx);
         self.confirm_dialog(&ctx);
+        self.service_dialog(&ctx);
         self.limits_dialog(&ctx);
         self.run_dialog(&ctx);
         drop_hint(&ctx);

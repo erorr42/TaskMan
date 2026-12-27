@@ -13,6 +13,7 @@ use crate::autostart::{Entry, Loader};
 use crate::icons::IconId;
 use crate::locks::{Check, Holder, Report};
 use crate::names::Names;
+use crate::services::SERVICES;
 use crate::sys::ProcKey;
 use crate::{App, Confirm, admin, icon, kill_button, title};
 
@@ -23,11 +24,13 @@ pub enum Tab {
     Locks,
     History,
     Network,
+    Services,
 }
 
-pub const TABS: [(Tab, Text); 5] = [
+pub const TABS: [(Tab, Text); 6] = [
     (Tab::Processes, Text("Процессы", "Processes")),
     (Tab::Network, Text("Сеть", "Network")),
+    (Tab::Services, SERVICES),
     (Tab::Autostart, Text("Автозагрузка", "Startup")),
     (Tab::Locks, Text("Кто держит файл", "Locked files")),
     (Tab::History, Text("История", "History")),
@@ -108,6 +111,10 @@ impl App {
         if tab == Tab::Network {
             self.network.only = None;
             self.network.refresh();
+        }
+        if tab == Tab::Services {
+            self.services.only = None;
+            self.services.refresh(ctx);
         }
     }
 

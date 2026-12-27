@@ -235,6 +235,127 @@ fn group_row_opens_and_closes() {
 }
 
 #[test]
+fn arrows_walk_through_list_and_groups() {
+    let mut snapshot = fake();
+    snapshot.processes[1].name = "alpha.exe".into();
+    snapshot.processes[1].title = "alpha.exe".into();
+    for pid in 1..60 {
+        snapshot.processes.push(process(pid, 0, &format!("p{pid:02}.exe"), 0.0, 1));
+    }
+    let mut h = Harness::new(snapshot);
+    let press = |h: &mut Harness, key| h.key(key, Modifiers::NONE);
+    let chosen = |h: &Harness| (h.app.selected.map(|k| k.pid), h.app.selected_group.is_some());
+    // Наверху группа: она выделяется целиком, а раскрывается стрелкой вправо или Enter.
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(chosen(&h), (None, true));
+    assert!(!h.shows("900020"));
+    press(&mut h, Key::ArrowRight);
+    assert!(h.shows("900020"));
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(chosen(&h), (Some(900_020), false));
+    press(&mut h, Key::ArrowLeft);
+    assert_eq!(chosen(&h), (None, true));
+    press(&mut h, Key::ArrowLeft);
+    assert!(!h.shows("900020") && chosen(&h) == (None, true));
+
+    // Delete спрашивает обо всей группе.
+    press(&mut h, Key::Delete);
+    assert!(h.shows("Завершить все процессы alpha.exe? Всего: 2"), "{:?}", h.texts);
+    // Пока открыт вопрос, стрелки список не трогают.
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(chosen(&h), (None, true));
+    h.click("Отмена");
+
+    // Последней строки сначала не видно, список прокручивается к ней сам.
+    let last = h.app.rows.rows.last().unwrap().index;
+    let last = h.app.snapshot.processes[last].key.pid;
+    assert!(!h.shows(&format!("p{last:02}.exe")));
+    press(&mut h, Key::End);
+    assert!(chosen(&h) == (Some(last), false) && h.shows(&format!("p{last:02}.exe")));
+    press(&mut h, Key::PageUp);
+    assert!(chosen(&h).0.is_some_and(|pid| pid != last));
+    press(&mut h, Key::Home);
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(chosen(&h), (None, true));
+
+    // В поле поиска стрелки остаются стрелками.
+    h.key(Key::F, Modifiers::COMMAND);
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(chosen(&h), (None, true));
+}
+
+#[test]
+fn arrows_open_and_close_branches() {
+    let mut h = Harness::new(fake());
+    h.click("Дерево");
+    h.click("900010");
+    for (key, order, selected) in [
+        (Key::ArrowLeft, &[900_030, 900_010][..], 900_010),
+        (Key::ArrowRight, &[900_030, 900_010, 900_020], 900_010),
+        (Key::ArrowDown, &[900_030, 900_010, 900_020], 900_020),
+        (Key::ArrowLeft, &[900_030, 900_010, 900_020], 900_010),
+    ] {
+        h.key(key, Modifiers::NONE);
+        assert_eq!((h.order().as_slice(), h.app.selected.unwrap().pid), (order, selected), "{key:?}");
+    }
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.shows("Кто запустил"));
+}
+
+/// Настоящие службы этого компьютера. Ничего не запускается и не останавливается.
+#[test]
+fn services_are_listed_and_found_by_process() {
+    let mut h = Harness::new(Collector::new().sample().unwrap());
+    let list = h.app.snapshot.processes.clone();
+    let manager = services::manager(&list).unwrap();
+    let host = list.iter().find(|p| p.parent == manager && !services::inside(p.key.pid).is_empty()).unwrap();
+    let title = services::inside(host.key.pid).remove(0);
+
+    // Из списка процессов видно, какие службы внутри.
+    h.app.apply(Action::Services("узел".into(), vec![host.key]));
+    h.wait_for(&title);
+    assert!(h.shows("Только узел") && h.shows("Работает") && h.shows("нужны права администратора"));
+    h.click(&title);
+    // Без прав администратора кнопка не нажимается.
+    h.click("Остановить");
+    assert!(!h.shows("Остановить службу"));
+    h.click("Только узел  ×");
+    h.click("Название или PID");
+    h.frame(vec![Event::Text("RpcSs".into())]);
+    h.settle();
+    let rpc = h.texts.iter().filter(|t| t.0 == "Вместе с Windows").count();
+    assert_eq!(rpc, 1, "{:?}", h.texts);
+
+    // И обратно: от службы к процессу.
+    let at = h.position("Вместе с Windows");
+    h.click_at(at, PointerButton::Secondary);
+    h.click("Показать процесс");
+    assert!(h.app.tab == Tab::Processes && h.app.rows.matched >= 1);
+}
+
+#[test]
+fn stopping_service_asks_first() {
+    let mut h = Harness::new(fake());
+    h.app.is_admin = true;
+    let ctx = h.ctx.clone();
+    h.app.open_tab(&ctx, Tab::Services);
+    h.wait_for("Работает");
+    // Ищем любую, которую можно остановить, и передумываем.
+    let running: Vec<Pos2> = h.texts.iter().filter(|t| t.0 == "Работает").map(|t| t.1).collect();
+    for at in running {
+        h.click_at(at, PointerButton::Primary);
+        h.click("Остановить");
+        if h.shows("Остановить службу") {
+            assert!(h.shows("могут перестать работать"));
+            h.click("Отмена");
+            assert!(!h.shows("Остановить службу") && h.app.message.is_none());
+            return;
+        }
+    }
+    panic!("на экране нет ни одной службы, которую можно остановить");
+}
+
+#[test]
 fn delete_asks_first_and_cancel_keeps_process() {
     let (mut child, snapshot, pid) = victim();
     let mut h = Harness::new(snapshot);
@@ -503,10 +624,12 @@ fn caption_leaves_buttons_alone() {
         assert!(c.bar.contains(at) && solid(&c, at), "{id}");
     }
     assert!(solid(&c, h.position("Автозагрузка")));
-    assert!(!solid(&c, Pos2::new(500.0, 20.0)) && !solid(&c, Pos2::new(12.0, 20.0)));
+    // Между последней вкладкой и первой кнопкой.
+    let gap = Pos2::new(h.ctx.read_response(egui::Id::unique("columns")).unwrap().rect.left() - 2.0, 20.0);
+    assert!(!solid(&c, gap) && !solid(&c, Pos2::new(12.0, 20.0)));
     // Щелчок по полосе должен закрыть открытое меню.
     h.press("columns");
-    assert!(solid(&caption(&h), Pos2::new(500.0, 20.0)));
+    assert!(solid(&caption(&h), gap));
 }
 
 #[test]
@@ -862,7 +985,7 @@ fn english_leaves_no_russian_text() {
     assert!(h.shows("Unsaved data"));
     check(&h, &mut left);
     h.click("Cancel");
-    for tab in ["Startup", "Locked files", "History"] {
+    for tab in ["Services", "Startup", "Locked files", "History"] {
         h.click(tab);
         check(&h, &mut left);
     }
