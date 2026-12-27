@@ -872,24 +872,28 @@ fn context_menu_changes_priority() {
 fn pictures() {
     let out = std::path::PathBuf::from(std::env::var("TASKMAN_SHOT").unwrap());
     lang::set_english(std::env::var_os("TASKMAN_ENGLISH").is_some());
-    const SIZE: Vec2 = Vec2::new(1000.0, 700.0);
+    const SIZE: Vec2 = Vec2::new(980.0, 680.0);
+    let windir = std::env::var("WINDIR").unwrap();
     // Файл, понятное название, процессор, память в МБ, чтение и запись, видеокарта, потоков.
-    let programs: [(&str, &str, f32, u64, f64, f32, u32); 14] = [
-        ("game.exe", "Star Harvest", 18.4, 5320, 2.4e6, 71.0, 96),
-        ("browser.exe", "Browser", 4.1, 860, 3.1e5, 6.0, 44),
-        ("browser.exe", "Browser", 2.2, 640, 9.0e4, 2.0, 31),
-        ("browser.exe", "Browser", 0.6, 410, 0.0, 0.0, 22),
-        ("editor.exe", "Photo Editor", 3.0, 1480, 1.2e6, 3.0, 38),
-        ("music.exe", "Music Player", 0.8, 210, 4.4e4, 0.0, 27),
-        ("chat.exe", "Messenger", 0.5, 340, 1.1e4, 0.4, 41),
-        ("mail.exe", "Mail", 0.2, 190, 0.0, 0.0, 18),
-        ("backup.exe", "Backup", 2.6, 95, 4.8e7, 0.0, 12),
-        ("explorer.exe", "Windows Explorer", 0.4, 160, 0.0, 0.2, 63),
-        ("notes.exe", "Notes", 0.0, 48, 0.0, 0.0, 7),
-        ("svchost.exe", "Host Process for Windows Services", 0.3, 120, 2.0e4, 0.0, 16),
-        ("svchost.exe", "Host Process for Windows Services", 0.0, 64, 0.0, 0.0, 9),
-        ("cloud.exe", "Cloud Drive", 0.1, 130, 6.0e3, 0.0, 24),
+    let programs: [(&str, Text, f32, u64, f64, f32, u32); 15] = [
+        ("Magnify.exe", Text("Экранная лупа", "Magnifier"), 6.4, 1412, 9.0e5, 12.0, 24),
+        ("WindowsPowerShell\\v1.0\\powershell.exe", Text("Windows PowerShell", "Windows PowerShell"), 2.2, 164, 2.5e6, 0.0, 31),
+        ("WindowsPowerShell\\v1.0\\powershell.exe", Text("Windows PowerShell", "Windows PowerShell"), 0.9, 92, 4.0e4, 0.0, 23),
+        ("dwm.exe", Text("Диспетчер окон рабочего стола", "Desktop Window Manager"), 2.3, 148, 0.0, 3.1, 18),
+        ("..\\explorer.exe", Text("Проводник", "Windows Explorer"), 1.2, 186, 4.1e4, 0.4, 92),
+        ("SearchIndexer.exe", Text("Индексатор службы Windows Search", "Windows Search Indexer"), 0.9, 64, 7.0e5, 0.0, 31),
+        ("svchost.exe", Text("Хост-процесс для служб Windows", "Host Process for Windows Services"), 0.4, 211, 3.1e4, 0.0, 41),
+        ("svchost.exe", Text("Хост-процесс для служб Windows", "Host Process for Windows Services"), 0.2, 128, 0.0, 0.0, 26),
+        ("svchost.exe", Text("Хост-процесс для служб Windows", "Host Process for Windows Services"), 0.0, 47, 0.0, 0.0, 12),
+        ("msinfo32.exe", Text("Сведения о системе", "System Information"), 0.2, 16, 1.2e4, 0.0, 8),
+        ("cleanmgr.exe", Text("Очистка диска", "Disk Cleanup"), 1.6, 38, 1.9e7, 0.0, 11),
+        ("mstsc.exe", Text("Подключение к удалённому рабочему столу", "Remote Desktop Connection"), 0.7, 96, 2.2e5, 0.9, 29),
+        ("notepad.exe", Text("Блокнот", "Notepad"), 0.0, 24, 0.0, 0.0, 6),
+        ("charmap.exe", Text("Таблица символов", "Character Map"), 0.0, 9, 0.0, 0.0, 3),
+        ("RuntimeBroker.exe", Text("Runtime Broker", "Runtime Broker"), 0.1, 41, 0.0, 0.0, 7),
     ];
+    let place = |name: &str| std::path::absolute(format!("{windir}\\System32\\{name}")).unwrap().display().to_string();
+    let file = |name: &str| name.rsplit('\\').next().unwrap().to_owned();
     let snapshot = |t: f32, slow: bool| {
         let wave = |a: f32, b: f32, speed: f32| a + b * (t * speed).sin();
         let mut s = fake();
@@ -897,11 +901,11 @@ fn pictures() {
             .iter()
             .enumerate()
             .map(|(n, &(name, title, cpu, memory, io, gpu, threads))| Process {
-                title: title.into(),
+                title: title.get().into(),
                 io,
                 gpu: Some(gpu),
                 threads,
-                ..process(4100 + 316 * n as u32, 1, name, if slow && n == 0 { 88.0 } else { cpu }, memory << 20)
+                ..process(4100 + 316 * n as u32, 1, &file(name), if slow && n == 0 { 81.0 } else { cpu }, memory << if slow && n == 0 { 22 } else { 20 })
             })
             .collect();
         s.cpu = if slow { 96.0 } else { wave(34.0, 8.0, 0.35) + wave(0.0, 4.0, 1.3) };
@@ -916,44 +920,70 @@ fn pictures() {
         };
         s
     };
-    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light"), (Theme::Dark, "slow"), (Theme::Dark, "launches"), (Theme::Light, "rules")] {
+    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light"), (Theme::Dark, "slow"), (Theme::Dark, "launches"), (Theme::Light, "history")] {
         let mut h = Harness::new(snapshot(0.0, false));
         use_windows_font(&h.ctx);
         use_style(&h.ctx, false);
         h.ctx.set_theme(theme);
+        for (n, (name, title, ..)) in programs.iter().enumerate() {
+            let key = h.app.snapshot.processes[n].key;
+            h.app.icons.pretend(&h.ctx, IconId::Process(key), &place(name));
+            h.app.titles.insert(file(name).into(), title.get().into());
+        }
         let mut canvas = raster::Canvas::default();
         canvas.resize(SIZE.x as usize, SIZE.y as usize);
         match name {
             "slow" => h.app.doctor.open = true,
-            "rules" => h.app.show_rules = true,
+            "history" => {
+                h.app.tab = Tab::History;
+                let now = journal::minute_now();
+                let mut journal = rules::lock(&h.app.shared.journal);
+                for minute in (0..52).filter(|minute| !(20..26).contains(minute)) {
+                    let mut s = snapshot(minute as f32, false);
+                    let part = (0.6 + 0.4 * (minute as f32 * 0.31).sin()).clamp(0.0, 1.0);
+                    s.cpu = 8.0 + 62.0 * part;
+                    s.processes.iter_mut().for_each(|p| p.cpu *= 0.4 + 2.2 * part);
+                    journal.add(&s, now - 52 + minute);
+                }
+            }
             "launches" => {
                 (h.app.tab, h.app.history.launches) = (Tab::History, true);
-                let start = journal::minute_now() * 600_000_000 + 116_444_736_000_000_000 - 3_000_000_000;
-                let seen = |pid: u32, created: i64, parent: u32, name: &str| launches::Seen { key: ProcKey { pid, created }, parent, name: name.into() };
-                let about = |key: ProcKey| {
-                    let command = match key.pid {
-                        11 => "game.exe -fullscreen",
-                        12 => "updater.exe /silent /check",
-                        13 => "powershell -WindowStyle Hidden -File sync.ps1",
-                        14 => "conhost.exe 0x4",
-                        _ => "notes.exe \"D:\\\\List.txt\"",
-                    };
-                    (Some(format!("C:\\Programs\\{}.exe", key.pid)), command.into())
-                };
-                let mut log = rules::lock(&h.app.shared.launches);
-                let base = |more: Vec<launches::Seen>| [vec![seen(5, 1, 0, "explorer.exe"), seen(6, 2, 0, "svchost.exe")], more].concat();
+                h.app.shared.quick.store(true, Ordering::Relaxed);
                 let second = 10_000_000;
-                log.step(base(vec![]), start, about);
-                let game = || seen(11, start, 5, "game.exe");
-                log.step(base(vec![game()]), start + second, about);
-                log.step(base(vec![game(), seen(12, start + 95 * second, 6, "updater.exe")]), start + 95 * second, about);
-                log.step(base(vec![game()]), start + 99 * second, about);
-                let flash = || seen(13, start + 140 * second, 6, "powershell.exe");
-                log.step(base(vec![game(), flash(), seen(14, start + 140 * second + 9, 13, "conhost.exe")]), start + 141 * second, about);
-                log.step(base(vec![game()]), start + 140 * second + 6_000_000, about);
-                log.step(base(vec![game(), seen(15, start + 200 * second, 5, "notes.exe")]), start + 201 * second, about);
-                for (file, title) in [("game.exe", "Star Harvest"), ("notes.exe", "Notes"), ("explorer.exe", "Windows Explorer"), ("powershell.exe", "Windows PowerShell")] {
-                    h.app.titles.insert(file.into(), title.into());
+                let start = journal::minute_now() * 600_000_000 + 116_444_736_000_000_000 - 300 * second;
+                // Номер, когда запущен, когда закрыт, кем, файл и командная строка.
+                let list: [(u32, i64, i64, u32, &str, &str); 9] = [
+                    (21, 3, 0, 5, "Magnify.exe", "Magnify.exe"),
+                    (22, 41, 47, 6, "cleanmgr.exe", "cleanmgr.exe /autoclean /d C:"),
+                    (23, 98, 0, 5, "notepad.exe", "notepad.exe \"D:\\List.txt\""),
+                    (24, 140, 141, 6, "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe -WindowStyle Hidden -File sync.ps1"),
+                    (25, 140, 141, 24, "conhost.exe", "conhost.exe 0x4"),
+                    (26, 177, 0, 5, "mstsc.exe", "mstsc.exe /v:office"),
+                    (27, 204, 212, 6, "SearchIndexer.exe", "SearchIndexer.exe /Embedding"),
+                    (28, 231, 0, 5, "charmap.exe", "charmap.exe"),
+                    (29, 260, 261, 6, "wscript.exe", "wscript.exe C:\\Tools\\check.vbs"),
+                ];
+                let mut log = rules::lock(&h.app.shared.launches);
+                for time in 0..280 {
+                    let alive = list.iter().filter(|l| l.1 <= time && (l.2 == 0 || time < l.2));
+                    let mut seen = vec![
+                        launches::Seen { key: ProcKey { pid: 5, created: 1 }, parent: 0, name: "explorer.exe".into() },
+                        launches::Seen { key: ProcKey { pid: 6, created: 2 }, parent: 0, name: "svchost.exe".into() },
+                    ];
+                    seen.extend(alive.map(|l| launches::Seen {
+                        key: ProcKey { pid: l.0, created: start + l.1 * second + i64::from(l.0) },
+                        parent: l.3,
+                        name: file(l.4).into(),
+                    }));
+                    let ended = start + time * second - 3_700_000;
+                    log.step(seen, ended, |key| {
+                        let about = list.iter().find(|l| l.0 == key.pid).unwrap();
+                        (Some(place(about.4)), about.5.into())
+                    });
+                }
+                for (_, _, _, _, name, _) in list {
+                    let path = place(name);
+                    h.app.icons.pretend(&h.ctx, IconId::File(Arc::from(std::path::Path::new(&path))), &path);
                 }
             }
             _ => {}
@@ -989,6 +1019,11 @@ fn frame_cost() {
         collector.sample().unwrap();
     }
     println!("сбор данных: {:?}", start.elapsed() / 50);
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        collector.list().unwrap();
+    }
+    println!("только список для журнала запусков: {:?}", start.elapsed() / 50);
 
     let mut h = Harness::new(collector.sample().unwrap());
     use_windows_font(&h.ctx);

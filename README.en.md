@@ -14,6 +14,8 @@ consists of a single file and needs no installation.
 - **Control:** end a process, a group or a process with its children, change priority, open the file location.
 - **Freezing:** pause a program without closing it and let it continue later from the same point.
 - **History:** what loaded the processor, memory, disk, network and graphics card over the last 7 days, even while minimized. Right-click a program to open its folder, even after it was closed. The history can be saved as a CSV table for Excel.
+- **“Why is it slow?”:** a button that tells in plain words what is in the way right now: the processor, memory, disk, a hot graphics card or a program that hangs, and which program is to blame.
+- **Launch log:** what was opened and closed, how long it ran and what started it. Helps to find out which window flashed and disappeared. It is on the History tab, under “Launches”.
 - **Details:** path, command line, user, rights and what started the process.
 - **Network:** the addresses each program is connected to and the ports it uses. If a port is busy, type its number into the search.
 - **Services:** which services are running, how they start and which of them are inside `svchost.exe`. As administrator you can start, stop and restart them.
@@ -25,10 +27,14 @@ consists of a single file and needs no installation.
 - **Run a new task:** a program, folder, file or address, as administrator if you like. Helps when Explorer hangs or closes.
 - **Processor limit:** right-click a program to give it a limit (5 to 75%) and to choose its cores.
 - **Rules:** the limit, cores and priority can be remembered and set every time the program starts.
-- **Warnings:** a Windows notification when a program uses the processor for a long time. Turn it on with the “Rules…” button.
+- **Warnings:** a Windows notification when a program uses the processor for a long time, when memory is running out or when a new program starts with Windows. Set them up with the “Rules…” button.
 - **Keyboard:** arrows, Page Up and Page Down, Home and End move through the list, right and left open and close groups, Enter shows details, Delete ends the process.
 - **Mini window:** a strip with processor, memory and graphics card load and its temperature, on top of games and other programs. You can add frames per second (FPS), clocks, disk and network, choose the size and transparency, and let clicks pass through. Set it up with a button in the top bar and drag it anywhere. It never takes focus from the game.
 - **Tray icon:** shows processor load while the window is minimized.
+
+![Why is it slow](docs/slow-en.png)
+
+The data in the pictures is made up.
 
 The light or dark theme follows Windows. The interface is in English and Russian: the first start uses
 the Windows language, and the button in the bottom right corner switches it.
@@ -56,6 +62,8 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 - The processor limit is shared by the program and everything it starts, and is lifted when TaskMan closes. The choice of cores lasts until the program itself closes. Parts of Windows cannot be limited.
 - Rules and warnings work while TaskMan is open, even when minimized. A rule finds a program by its file name.
 - A service cannot be stopped while other running services need it: TaskMan names them but does not stop them itself.
+- The launch log is not written to the disk and disappears when TaskMan closes. The list is normally checked once a second, so shorter launches are visible only with “Catch launches shorter than a second” turned on.
+- TaskMan tells about a new startup item within a few minutes. The items it already knows are in `%APPDATA%\taskman\startup.txt`.
 - History is recorded while the program is open and kept for 7 days on this computer only, in `%APPDATA%\taskman\history`. The History tab has a button to erase it.
 - Frames per second need administrator rights. TaskMan counts the frame records Windows itself keeps and does not touch the game.
 - A frozen program stays frozen after this one is closed. Open it again to unfreeze.
