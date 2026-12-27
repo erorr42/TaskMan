@@ -35,8 +35,10 @@ mod traffic;
 mod tray;
 mod window;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -166,7 +168,20 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     use_windows_font(&ctx);
     use_style(&ctx, app.animate);
     let journal = Arc::clone(&app.shared.journal);
-    let (size, maximized) = window::run(
+    let app = Rc::new(RefCell::new(app));
+    let leave = {
+        let app = Rc::clone(&app);
+        move |(size, maximized): window::Shape| {
+            traffic::stop();
+            journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
+            // Занято, только если Windows выключается посреди кадра: тогда останутся прежние настройки.
+            if let (Some(file), Ok(app)) = (&file, app.try_borrow()) {
+                // Сообщить об ошибке уже негде; в следующий раз будет обычный вид.
+                let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
+            }
+        }
+    };
+    let shape = window::run(
         window::Settings {
             title: window_title(is_admin),
             size: saved.size,
@@ -177,17 +192,13 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
         },
         ctx,
         move |handle| hwnd.store(handle, Ordering::Relaxed),
-        |ui| app.show(ui),
+        leave.clone(),
+        |ui| app.borrow_mut().show(ui),
     )?;
     if let Some(tray) = tray.get() {
         tray.remove();
     }
-    traffic::stop();
-    journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
-    if let Some(file) = &file {
-        // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
-        let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
-    }
+    leave(shape);
     Ok(())
 }
 

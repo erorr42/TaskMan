@@ -1,6 +1,7 @@
 //! Окно: события winit передаются в egui, готовый кадр выводится через GDI.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use egui::ViewportCommand;
@@ -19,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetSystemMetrics, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, IsZoomed, SM_CXICON, SM_CXSMICON, SW_SHOWMAXIMIZED, SYSTEM_METRICS_INDEX,
-    SetWindowLongPtrW, ShowWindow, WM_ERASEBKGND, WM_NCHITTEST, WNDPROC,
+    SetWindowLongPtrW, ShowWindow, WM_ENDSESSION, WM_ERASEBKGND, WM_NCHITTEST, WNDPROC,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -62,6 +63,7 @@ struct Runner<F> {
     settings: Settings,
     ctx: egui::Context,
     on_open: Option<Box<dyn FnOnce(isize)>>,
+    on_end: Option<Rc<dyn Fn(Shape)>>,
     /// Почему окно не открылось.
     failed: Option<OsError>,
     ui: F,
@@ -88,14 +90,18 @@ struct Open {
     whole: Instant,
 }
 
-/// Показывает окно и работает, пока его не закроют. Возвращает последний размер окна
-/// и было ли оно развёрнуто.
+/// Последний размер не развёрнутого окна и развёрнуто ли оно.
+pub type Shape = ([f64; 2], bool);
+
+/// Показывает окно и работает, пока его не закроют. Возвращает последний вид окна.
+/// `on_end` вызывается, когда Windows выключается: после этого она закрывает программу сама.
 pub fn run(
     settings: Settings,
     ctx: egui::Context,
     on_open: impl FnOnce(isize) + 'static,
+    on_end: impl Fn(Shape) + 'static,
     ui: impl FnMut(&mut egui::Ui),
-) -> Result<([f64; 2], bool), Box<dyn std::error::Error>> {
+) -> Result<Shape, Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<Repaint>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     ctx.set_request_repaint_callback(move |info| {
@@ -107,6 +113,7 @@ pub fn run(
         settings,
         ctx,
         on_open: Some(Box::new(on_open)),
+        on_end: Some(Rc::new(on_end)),
         failed: None,
         ui,
         open: None,
@@ -117,7 +124,13 @@ pub fn run(
         modifiers: ModifiersState::empty(),
         closing: false,
     };
-    event_loop.run_app(&mut runner)?;
+    let result = event_loop.run_app(&mut runner);
+    HOOK.with_borrow_mut(|h| {
+        if let Some(hook) = h {
+            hook.on_end = None;
+        }
+    });
+    result?;
     if let Some(error) = runner.failed {
         return Err(error.into());
     }
@@ -152,6 +165,7 @@ impl<F: FnMut(&mut egui::Ui)> Runner<F> {
             if !self.settings.maximized {
                 self.settings.size = size.to_logical::<f64>(open.window.scale_factor()).into();
             }
+            remember_shape((self.settings.size, self.settings.maximized));
         }
         // Кадр сразу после открытия окна не задерживаем.
         self.last_frame = open.shown.then(Instant::now);
@@ -283,7 +297,8 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
             Some(2048),
         );
         self.open = Some(Open { window, hwnd, input, canvas: Canvas::default(), shown: false, draw_edge: !has_system_edge(hwnd), whole: Instant::now() });
-        take_over(hwnd);
+        take_over(hwnd, self.on_end.take());
+        remember_shape((self.settings.size, self.settings.maximized));
         self.follow_monitor();
         // Скрытому окну Windows не присылает запрос на рисование.
         self.redraw();
@@ -416,6 +431,8 @@ struct Hook {
     /// Готовый кадр. Заполнен только на время показа окна.
     opening: Option<*const Canvas>,
     zones: Zones,
+    on_end: Option<Rc<dyn Fn(Shape)>>,
+    shape: Shape,
 }
 
 /// Полоса, за которую окно таскают, и кнопки на ней. В пикселях от угла окна.
@@ -460,7 +477,7 @@ thread_local! {
 }
 
 /// Ставит свой обработчик перед обработчиком winit.
-fn take_over(hwnd: isize) {
+fn take_over(hwnd: isize, on_end: Option<Rc<dyn Fn(Shape)>>) {
     // SAFETY: окно принадлежит этому потоку, обработчик имеет нужную сигнатуру,
     // а прежний адрес вернула сама Windows. Пока HOOK пуст, сообщений обработчику не будет:
     // они приходят только в этот же поток.
@@ -468,7 +485,7 @@ fn take_over(hwnd: isize) {
         let ours = window_proc as *const () as usize;
         let previous = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, ours as _);
         let previous = std::mem::transmute::<usize, WNDPROC>(previous as usize);
-        let hook = Hook { previous, opening: None, zones: Zones::default() };
+        let hook = Hook { previous, opening: None, zones: Zones::default(), on_end, shape: Shape::default() };
         HOOK.with_borrow_mut(|h| *h = Some(hook));
     }
 }
@@ -483,6 +500,14 @@ fn set_caption(caption: Option<Caption>, scale: f32) {
     HOOK.with_borrow_mut(|h| {
         if let Some(hook) = h {
             hook.zones = zones;
+        }
+    });
+}
+
+fn remember_shape(shape: Shape) {
+    HOOK.with_borrow_mut(|h| {
+        if let Some(hook) = h {
+            hook.shape = shape;
         }
     });
 }
@@ -532,6 +557,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     })
                 });
                 part as LRESULT
+            }
+            // Windows выключается. После ответа программы может уже не быть, до конца `main` она не дойдёт.
+            Some(_) if msg == WM_ENDSESSION && w != 0 => {
+                let end = HOOK.with_borrow(|h| h.as_ref().and_then(|h| Some((h.on_end.clone()?, h.shape))));
+                if let Some((on_end, shape)) = end {
+                    on_end(shape);
+                }
+                0
             }
             Some((previous, _)) => CallWindowProcW(previous, hwnd, msg, w, l),
             None => DefWindowProcW(hwnd, msg, w, l),
