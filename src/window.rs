@@ -33,6 +33,7 @@ use winit::window::{Icon, Window, WindowId, WindowLevel};
 
 use crate::raster::{Area, Canvas};
 use crate::shell;
+use crate::single;
 use crate::title::Caption;
 
 pub struct Settings {
@@ -270,6 +271,7 @@ impl<F: FnMut(&mut egui::Ui)> ApplicationHandler<Repaint> for Runner<F> {
             .with_window_icon(icon(self.settings.icon, SM_CXSMICON))
             .with_taskbar_icon(icon(self.settings.icon, SM_CXICON))
             .with_window_level(window_level(self.settings.on_top))
+            .with_class_name(single::CLASS)
             // Верхнюю полосу рисует сама программа, тень и анимации остаются от Windows.
             .with_decorations(false)
             .with_undecorated_shadow(true)
@@ -433,6 +435,8 @@ struct Hook {
     zones: Zones,
     on_end: Option<Rc<dyn Fn(Shape)>>,
     shape: Shape,
+    /// Этим сообщением повторный запуск просит показать окно.
+    show: u32,
 }
 
 /// Полоса, за которую окно таскают, и кнопки на ней. В пикселях от угла окна.
@@ -485,8 +489,9 @@ fn take_over(hwnd: isize, on_end: Option<Rc<dyn Fn(Shape)>>) {
         let ours = window_proc as *const () as usize;
         let previous = SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, ours as _);
         let previous = std::mem::transmute::<usize, WNDPROC>(previous as usize);
-        let hook = Hook { previous, opening: None, zones: Zones::default(), on_end, shape: Shape::default() };
+        let hook = Hook { previous, opening: None, zones: Zones::default(), on_end, shape: Shape::default(), show: single::message() };
         HOOK.with_borrow_mut(|h| *h = Some(hook));
+        single::listen(hwnd as HWND);
     }
 }
 
@@ -535,6 +540,7 @@ fn show_with_content(window: &Window, hwnd: isize, canvas: &Canvas, maximized: b
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let state = HOOK.with_borrow(|h| h.as_ref().map(|hook| (hook.previous, hook.opening)));
+    let show = HOOK.with_borrow(|h| h.as_ref().map_or(0, |hook| hook.show));
     // SAFETY: указатель на кадр верен, пока он записан в HOOK; для WM_ERASEBKGND
     // wParam — контекст рисования этого окна; прежний обработчик вернула Windows.
     unsafe {
@@ -557,6 +563,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     })
                 });
                 part as LRESULT
+            }
+            Some(_) if msg == show && show != 0 => {
+                single::come_forward(hwnd);
+                0
             }
             // Windows выключается. После ответа программы может уже не быть, до конца `main` она не дойдёт.
             Some(_) if msg == WM_ENDSESSION && w != 0 => {

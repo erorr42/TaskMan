@@ -26,6 +26,7 @@ mod run;
 mod shell;
 mod shortcut;
 mod sign;
+mod single;
 mod store;
 mod sys;
 mod tabs;
@@ -162,6 +163,7 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load).unwrap_or_default();
     lang::set_english(saved.english);
+    let Some(_only) = single::claim(is_admin) else { return Ok(()) };
     let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
     app.use_prefs(&saved);
     app.is_admin = is_admin;
