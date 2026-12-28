@@ -10,15 +10,19 @@ use egui::{Align, Layout, RichText};
 use windows_sys::Win32::System::Threading::NORMAL_PRIORITY_CLASS;
 
 use crate::App;
+use crate::graphs::mem_percent;
 use crate::lang::{Text, say, tr};
 use crate::limits::Limits;
 use crate::model::group_key;
-use crate::sys::{self, ProcKey, Process};
+use crate::sys::{self, ProcKey, Process, Snapshot};
 
 pub const RULES: Text = Text("Правила…", "Rules…");
 
 pub const LOADS: [u32; 3] = [25, 50, 80];
 pub const MINUTES: [u32; 3] = [1, 5, 15];
+pub const MEMORY: [u32; 3] = [80, 90, 95];
+/// Память должна быть занята столько секунд подряд: одна большая задача — ещё не беда.
+const MEMORY_SECONDS: f32 = 30.0;
 
 /// Что делать с программой. Пустое поле — не вмешиваться.
 #[derive(Clone, PartialEq, Debug)]
@@ -78,18 +82,24 @@ impl Rule {
     }
 }
 
-/// Когда предупреждать о долгой нагрузке.
+/// О чём предупреждать.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Alert {
+    /// О долгой нагрузке на процессор.
     pub on: bool,
     /// Доля всего процессора.
     pub load: u32,
     pub minutes: u32,
+    /// О том, что кончается память.
+    pub memory: bool,
+    pub memory_percent: u32,
+    /// О новой программе в автозагрузке.
+    pub startup: bool,
 }
 
 impl Default for Alert {
     fn default() -> Self {
-        Self { on: false, load: 80, minutes: 5 }
+        Self { on: false, load: 80, minutes: 5, memory: false, memory_percent: 90, startup: true }
     }
 }
 
@@ -199,7 +209,50 @@ impl Watch {
     }
 }
 
-/// Заголовок и текст уведомления.
+/// Следит, не кончается ли память.
+#[derive(Default)]
+pub struct MemoryWatch {
+    seconds: f32,
+    told: bool,
+}
+
+impl MemoryWatch {
+    /// Заголовок и текст, если пора сказать. Говорится один раз, пока память не освободится.
+    pub fn step(&mut self, snapshot: &Snapshot, alert: &Alert, passed: f32) -> Option<(String, String)> {
+        if !alert.memory || snapshot.mem_total == 0 {
+            *self = Self::default();
+            return None;
+        }
+        let used = mem_percent(snapshot);
+        let limit = alert.memory_percent as f32;
+        if used < limit {
+            self.seconds = 0.0;
+            // Запас: иначе на самой границе уведомления шли бы одно за другим.
+            self.told &= used >= limit - 5.0;
+            return None;
+        }
+        self.seconds += passed.clamp(0.0, 5.0);
+        if self.told || self.seconds < MEMORY_SECONDS {
+            return None;
+        }
+        self.told = true;
+        let mut sums: HashMap<Arc<str>, (u64, &str)> = HashMap::new();
+        for p in &snapshot.processes {
+            sums.entry(group_key(&p.name)).or_insert((0, &p.name)).0 += p.memory;
+        }
+        let top = sums.into_values().max();
+        let who = top.map_or_else(String::new, |(bytes, name)| {
+            let size = bytes as f64 / f64::from(1 << 30);
+            say!(" Больше всех у {name}: {size:.1} ГБ.", " {name} uses the most: {size:.1} GB.")
+        });
+        Some((
+            say!("Память занята на {used:.0}%", "Memory is {used:.0}% full"),
+            say!("Скоро всё может замедлиться.{who} Нажмите, чтобы открыть TaskMan.", "Everything may slow down soon.{who} Click to open TaskMan."),
+        ))
+    }
+}
+
+/// Заголовок и текст уведомления о нагрузке.
 pub fn notice(name: &str, load: f32, alert: &Alert) -> (String, String) {
     (
         say!("{name} нагружает процессор", "{name} is using the processor"),
@@ -304,6 +357,15 @@ impl App {
                     }
                 });
             });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut alert.memory, tr("Предупреждать, когда память занята больше чем на", "Warn when memory is fuller than"));
+                ui.add_enabled_ui(alert.memory, |ui| {
+                    for percent in MEMORY {
+                        ui.selectable_value(&mut alert.memory_percent, percent, format!("{percent}%"));
+                    }
+                });
+            });
+            ui.checkbox(&mut alert.startup, tr("Сообщать о новых программах в автозагрузке", "Tell about new programs that start with Windows"));
             ui.add_space(8.0);
             ui.label(RichText::new(tr(
                 "Правила и предупреждения работают, пока TaskMan открыт, в том числе свёрнутый.",
@@ -382,8 +444,27 @@ mod tests {
     }
 
     #[test]
+    fn full_memory_is_told_once() {
+        let alert = Alert { memory: true, ..Default::default() };
+        let mut watch = MemoryWatch::default();
+        let mut game = process(1, "Game.exe", 0.0);
+        game.memory = 6 << 30;
+        let mut run = |used: u64, seconds: usize| -> Vec<String> {
+            let s = Snapshot { processes: vec![game.clone(), process(2, "b.exe", 0.0)], mem_used: used, mem_total: 100, ..Default::default() };
+            (0..seconds).filter_map(|_| watch.step(&s, &alert, 1.0)).map(|(title, text)| title + &text).collect()
+        };
+        assert!(run(95, 29).is_empty() && run(50, 1).is_empty() && run(95, 29).is_empty());
+        let told = run(95, 100);
+        assert!(told.len() == 1 && told[0].contains("95%") && told[0].contains("Game.exe: 6.0 ГБ"), "{told:?}");
+        // Чуть ниже предела — ещё тот же случай, заметно ниже — уже новый.
+        assert!(run(88, 5).is_empty() && run(95, 60).is_empty() && run(60, 1).is_empty());
+        assert_eq!(run(95, 60).len(), 1);
+        assert!(MemoryWatch::default().step(&Snapshot { mem_used: 99, mem_total: 100, ..Default::default() }, &Alert::default(), 60.0).is_none());
+    }
+
+    #[test]
     fn long_load_is_told_once() {
-        let alert = Alert { on: true, load: 50, minutes: 1 };
+        let alert = Alert { on: true, load: 50, minutes: 1, ..Default::default() };
         let mut watch = Watch::default();
         // Нагрузка двух процессов складывается: вместе они как раз на пределе.
         let hot = [process(1, "Game.exe", 30.0), process(2, "game.exe", 25.0), process(3, "b.exe", 40.0)];

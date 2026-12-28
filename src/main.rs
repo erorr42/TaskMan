@@ -5,13 +5,16 @@ mod archive;
 mod autostart;
 mod crash;
 mod details;
+mod doctor;
 mod export;
 mod feed;
 mod frames;
 mod graphs;
+mod guard;
 mod icons;
 mod journal;
 mod lang;
+mod launches;
 mod limits;
 mod load;
 mod locks;
@@ -57,6 +60,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 
+use doctor::{Doctor, WHY_SLOW};
 use feed::{Input, Output, feed};
 use graphs::{Graphs, speed};
 use journal::{History, Journal};
@@ -70,7 +74,8 @@ use names::Names;
 use network::Network;
 use overlay::Overlay;
 use prefs::Prefs;
-use rules::{RULES, Rules, Watch, lock};
+use launches::Launches;
+use rules::{MemoryWatch, RULES, Rules, Watch, lock};
 use services::{SERVICES, Services};
 use sign::Origins;
 use sys::{Collector, ProcKey, Process, Snapshot, Status};
@@ -279,7 +284,7 @@ fn collect(
     let mut meter = Meter::new();
     let mut traffic = Traffic::start().ok();
     let mut wait = Duration::from_millis(250);
-    let (mut watch, mut sampled) = (Watch::default(), Instant::now());
+    let (mut watch, mut memory, mut sampled) = (Watch::default(), MemoryWatch::default(), Instant::now());
     loop {
         match wake.recv_timeout(wait) {
             Ok(()) => std::thread::sleep(Duration::from_millis(250)),
@@ -292,6 +297,7 @@ fn collect(
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
             meter.gpu_by_process(&mut snapshot.processes);
+            launches::take(&shared, &snapshot.processes);
             lock(&shared.rules).apply(&snapshot.processes, &shared.limits);
             if let Some(traffic) = &mut traffic {
                 traffic.split(&mut snapshot.processes);
@@ -325,6 +331,9 @@ fn collect(
                 let (title, text) = rules::notice(&name, load, &alert);
                 tray.notify(title, text);
             }
+            if let Some((title, text)) = memory.step(snapshot, &alert, passed) {
+                tray.notify(title, text);
+            }
             tray.update(snapshot);
         }
         if let Ok(snapshot) = &sample
@@ -353,6 +362,11 @@ struct Shared {
     overlay: Arc<Overlay>,
     rules: Arc<Mutex<Rules>>,
     limits: Arc<Mutex<Limits>>,
+    launches: Arc<Mutex<Launches>>,
+    /// За запусками следит отдельный поток, пять раз в секунду.
+    quick: Arc<AtomicBool>,
+    /// Новые записи автозагрузки, о которых сообщили в этот раз.
+    fresh: Arc<Mutex<HashSet<String>>>,
 }
 
 struct Confirm {
@@ -442,6 +456,7 @@ struct App {
     update: Update,
     /// Открыто окошко с правилами.
     show_rules: bool,
+    doctor: Doctor,
     run: Option<run::Run>,
     last_command: String,
     /// Программа запущена с правами администратора.
@@ -467,6 +482,7 @@ impl App {
         let window = Arc::clone(&hwnd);
         let shared = Shared::default();
         let collected = shared.clone();
+        guard::start(shared.clone(), Arc::clone(&tray));
         std::thread::spawn(move || collect(ctx, window, tray, collected, out, wake_rx));
         Self {
             shared,
@@ -523,6 +539,7 @@ impl App {
             limiter: None,
             update: Update::new(REPO),
             show_rules: false,
+            doctor: Doctor::default(),
             run: None,
             last_command: String::new(),
             is_admin: false,
@@ -556,6 +573,7 @@ impl App {
             rules.list.clone_from(&prefs.rules);
             rules.alert = prefs.alert.clone();
         }
+        launches::set_quick(&self.shared, prefs.quick);
         self.dirty = true;
     }
 
@@ -603,6 +621,7 @@ impl App {
             english: lang::is_english(),
             rules,
             alert,
+            quick: self.shared.quick.load(Ordering::Relaxed),
         }
     }
 
@@ -628,6 +647,7 @@ impl App {
                     let wanted = self.columns.contains(&SortBy::Signature);
                     self.origins.update(ctx, &snapshot.processes, wanted);
                     self.origins.apply(&mut snapshot.processes);
+                    self.doctor.add(&snapshot);
                     self.snapshot = snapshot;
                     if self.tab == Tab::Network {
                         self.network.refresh();
@@ -907,7 +927,8 @@ impl App {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text(tr("Поиск по имени или PID (Ctrl+F)", "Search by name or PID (Ctrl+F)"))
-                    .desired_width(280.0),
+                    // В узком окне иначе не поместились бы кнопки справа.
+                    .desired_width((ui.available_width() - 720.0).clamp(150.0, 280.0)),
             );
             if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
                 search.request_focus();
@@ -935,6 +956,9 @@ impl App {
                 }
                 if ui.button(RULES.get()).clicked() {
                     self.show_rules = true;
+                }
+                if ui.button(WHY_SLOW.get()).clicked() {
+                    self.open_doctor();
                 }
             });
         });
@@ -1464,6 +1488,7 @@ impl App {
             && self.run.is_none()
             && self.limiter.is_none()
             && !self.show_rules
+            && !self.doctor.open
             && self.tab == Tab::Processes
             && !ctx.egui_wants_keyboard_input()
         {
@@ -1499,6 +1524,7 @@ impl App {
         self.service_dialog(&ctx);
         self.limits_dialog(&ctx);
         self.rules_dialog(&ctx);
+        self.doctor_dialog(&ctx);
         self.run_dialog(&ctx);
         drop_hint(&ctx);
     }

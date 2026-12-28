@@ -442,7 +442,7 @@ impl Clock {
     }
 }
 
-fn base_clock() -> Option<f64> {
+pub fn base_clock() -> Option<f64> {
     // Место для самого большого числа потоков в одной группе процессоров.
     let mut list = [PROCESSOR_POWER_INFORMATION::default(); 64];
     let size = size_of_val(&list) as u32;

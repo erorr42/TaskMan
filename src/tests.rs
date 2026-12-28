@@ -865,6 +865,150 @@ fn context_menu_changes_priority() {
     assert_eq!(actual, Some(0x40));
 }
 
+/// Картинки для описания: `cargo test -- --ignored tests::pictures`, папка в TASKMAN_SHOT.
+/// Для английского описания: TASKMAN_ENGLISH=1. Все данные выдуманы.
+#[test]
+#[ignore = "рисует картинки, а не проверяет"]
+fn pictures() {
+    let out = std::path::PathBuf::from(std::env::var("TASKMAN_SHOT").unwrap());
+    lang::set_english(std::env::var_os("TASKMAN_ENGLISH").is_some());
+    const SIZE: Vec2 = Vec2::new(980.0, 680.0);
+    let windir = std::env::var("WINDIR").unwrap();
+    // Файл, понятное название, процессор, память в МБ, чтение и запись, видеокарта, потоков.
+    let programs: [(&str, Text, f32, u64, f64, f32, u32); 15] = [
+        ("Magnify.exe", Text("Экранная лупа", "Magnifier"), 6.4, 1412, 9.0e5, 12.0, 24),
+        ("WindowsPowerShell\\v1.0\\powershell.exe", Text("Windows PowerShell", "Windows PowerShell"), 2.2, 164, 2.5e6, 0.0, 31),
+        ("WindowsPowerShell\\v1.0\\powershell.exe", Text("Windows PowerShell", "Windows PowerShell"), 0.9, 92, 4.0e4, 0.0, 23),
+        ("dwm.exe", Text("Диспетчер окон рабочего стола", "Desktop Window Manager"), 2.3, 148, 0.0, 3.1, 18),
+        ("..\\explorer.exe", Text("Проводник", "Windows Explorer"), 1.2, 186, 4.1e4, 0.4, 92),
+        ("SearchIndexer.exe", Text("Индексатор службы Windows Search", "Windows Search Indexer"), 0.9, 64, 7.0e5, 0.0, 31),
+        ("svchost.exe", Text("Хост-процесс для служб Windows", "Host Process for Windows Services"), 0.4, 211, 3.1e4, 0.0, 41),
+        ("svchost.exe", Text("Хост-процесс для служб Windows", "Host Process for Windows Services"), 0.2, 128, 0.0, 0.0, 26),
+        ("svchost.exe", Text("Хост-процесс для служб Windows", "Host Process for Windows Services"), 0.0, 47, 0.0, 0.0, 12),
+        ("msinfo32.exe", Text("Сведения о системе", "System Information"), 0.2, 16, 1.2e4, 0.0, 8),
+        ("cleanmgr.exe", Text("Очистка диска", "Disk Cleanup"), 1.6, 38, 1.9e7, 0.0, 11),
+        ("mstsc.exe", Text("Подключение к удалённому рабочему столу", "Remote Desktop Connection"), 0.7, 96, 2.2e5, 0.9, 29),
+        ("notepad.exe", Text("Блокнот", "Notepad"), 0.0, 24, 0.0, 0.0, 6),
+        ("charmap.exe", Text("Таблица символов", "Character Map"), 0.0, 9, 0.0, 0.0, 3),
+        ("RuntimeBroker.exe", Text("Runtime Broker", "Runtime Broker"), 0.1, 41, 0.0, 0.0, 7),
+    ];
+    let place = |name: &str| std::path::absolute(format!("{windir}\\System32\\{name}")).unwrap().display().to_string();
+    let file = |name: &str| name.rsplit('\\').next().unwrap().to_owned();
+    let snapshot = |t: f32, slow: bool| {
+        let wave = |a: f32, b: f32, speed: f32| a + b * (t * speed).sin();
+        let mut s = fake();
+        s.processes = programs
+            .iter()
+            .enumerate()
+            .map(|(n, &(name, title, cpu, memory, io, gpu, threads))| Process {
+                title: title.get().into(),
+                io,
+                gpu: Some(gpu),
+                threads,
+                ..process(4100 + 316 * n as u32, 1, &file(name), if slow && n == 0 { 81.0 } else { cpu }, memory << if slow && n == 0 { 22 } else { 20 })
+            })
+            .collect();
+        s.cpu = if slow { 96.0 } else { wave(34.0, 8.0, 0.35) + wave(0.0, 4.0, 1.3) };
+        s.cores = (0..12).map(|n| (wave(35.0, 20.0, 0.3 + n as f32 * 0.07) + n as f32 * 2.0).clamp(2.0, 100.0)).collect();
+        (s.mem_used, s.mem_total) = (((if slow { 14.6 } else { 11.2 }) * f64::from(1 << 30)) as u64, 16 << 30);
+        let (read, write) = (f64::from(wave(3.2e7, 1.6e7, 0.5).max(0.0)), f64::from(wave(1.8e7, 9.0e6, 0.8).max(0.0)));
+        s.load = load::Load {
+            disk: Some(load::Disk { busy: wave(28.0, 14.0, 0.5), read, write }),
+            net: Some(load::Net { down: f64::from(wave(2.4e6, 1.7e6, 0.4)), up: f64::from(wave(3.0e5, 1.8e5, 0.6)) }),
+            gpu: Some(load::Gpu { busy: wave(71.0, 12.0, 0.25), memory_used: 6 << 30, memory_total: 12 << 30, temperature: Some(64.0), clock: Some(2.4e9) }),
+            cpu_clock: Some(4.3e9),
+        };
+        s
+    };
+    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light"), (Theme::Dark, "slow"), (Theme::Dark, "launches"), (Theme::Light, "history")] {
+        let mut h = Harness::new(snapshot(0.0, false));
+        use_windows_font(&h.ctx);
+        use_style(&h.ctx, false);
+        h.ctx.set_theme(theme);
+        for (n, (name, title, ..)) in programs.iter().enumerate() {
+            let key = h.app.snapshot.processes[n].key;
+            h.app.icons.pretend(&h.ctx, IconId::Process(key), &place(name));
+            h.app.titles.insert(file(name).into(), title.get().into());
+        }
+        let mut canvas = raster::Canvas::default();
+        canvas.resize(SIZE.x as usize, SIZE.y as usize);
+        match name {
+            "slow" => h.app.doctor.open = true,
+            "history" => {
+                h.app.tab = Tab::History;
+                let now = journal::minute_now();
+                let mut journal = rules::lock(&h.app.shared.journal);
+                for minute in (0..52).filter(|minute| !(20..26).contains(minute)) {
+                    let mut s = snapshot(minute as f32, false);
+                    let part = (0.6 + 0.4 * (minute as f32 * 0.31).sin()).clamp(0.0, 1.0);
+                    s.cpu = 8.0 + 62.0 * part;
+                    s.processes.iter_mut().for_each(|p| p.cpu *= 0.4 + 2.2 * part);
+                    journal.add(&s, now - 52 + minute);
+                }
+            }
+            "launches" => {
+                (h.app.tab, h.app.history.launches) = (Tab::History, true);
+                h.app.shared.quick.store(true, Ordering::Relaxed);
+                let second = 10_000_000;
+                let start = journal::minute_now() * 600_000_000 + 116_444_736_000_000_000 - 300 * second;
+                // Номер, когда запущен, когда закрыт, кем, файл и командная строка.
+                let list: [(u32, i64, i64, u32, &str, &str); 9] = [
+                    (21, 3, 0, 5, "Magnify.exe", "Magnify.exe"),
+                    (22, 41, 47, 6, "cleanmgr.exe", "cleanmgr.exe /autoclean /d C:"),
+                    (23, 98, 0, 5, "notepad.exe", "notepad.exe \"D:\\List.txt\""),
+                    (24, 140, 141, 6, "WindowsPowerShell\\v1.0\\powershell.exe", "powershell.exe -WindowStyle Hidden -File sync.ps1"),
+                    (25, 140, 141, 24, "conhost.exe", "conhost.exe 0x4"),
+                    (26, 177, 0, 5, "mstsc.exe", "mstsc.exe /v:office"),
+                    (27, 204, 212, 6, "SearchIndexer.exe", "SearchIndexer.exe /Embedding"),
+                    (28, 231, 0, 5, "charmap.exe", "charmap.exe"),
+                    (29, 260, 261, 6, "wscript.exe", "wscript.exe C:\\Tools\\check.vbs"),
+                ];
+                let mut log = rules::lock(&h.app.shared.launches);
+                for time in 0..280 {
+                    let alive = list.iter().filter(|l| l.1 <= time && (l.2 == 0 || time < l.2));
+                    let mut seen = vec![
+                        launches::Seen { key: ProcKey { pid: 5, created: 1 }, parent: 0, name: "explorer.exe".into() },
+                        launches::Seen { key: ProcKey { pid: 6, created: 2 }, parent: 0, name: "svchost.exe".into() },
+                    ];
+                    seen.extend(alive.map(|l| launches::Seen {
+                        key: ProcKey { pid: l.0, created: start + l.1 * second + i64::from(l.0) },
+                        parent: l.3,
+                        name: file(l.4).into(),
+                    }));
+                    let ended = start + time * second - 3_700_000;
+                    log.step(seen, ended, |key| {
+                        let about = list.iter().find(|l| l.0 == key.pid).unwrap();
+                        (Some(place(about.4)), about.5.into())
+                    });
+                }
+                for (_, _, _, _, name, _) in list {
+                    let path = place(name);
+                    h.app.icons.pretend(&h.ctx, IconId::File(Arc::from(std::path::Path::new(&path))), &path);
+                }
+            }
+            _ => {}
+        }
+        for i in 0..75 {
+            assert!(h.out.send(Ok(snapshot(i as f32, name == "slow"))));
+            h.time += 1.0;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
+                time: Some(h.time),
+                ..Default::default()
+            };
+            let mut output = h.ctx.run_ui(input, |ui| h.app.show(ui));
+            canvas.update_textures(&output.textures_delta);
+            let shapes = h.ctx.tessellate(output.shapes, output.pixels_per_point);
+            canvas.paint(shapes, output.pixels_per_point);
+            canvas.free_textures(&output.textures_delta);
+            output.textures_delta.clear();
+        }
+        let mut ppm = format!("P6 {} {} 255\n", SIZE.x, SIZE.y).into_bytes();
+        ppm.extend(canvas.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(out.join(format!("{name}.ppm")), ppm).unwrap();
+    }
+}
+
 /// Цена кадра по этапам: cargo test --release -- --ignored --nocapture frame_cost
 #[test]
 #[ignore = "замер, а не проверка"]
@@ -875,6 +1019,11 @@ fn frame_cost() {
         collector.sample().unwrap();
     }
     println!("сбор данных: {:?}", start.elapsed() / 50);
+    let start = std::time::Instant::now();
+    for _ in 0..50 {
+        collector.list().unwrap();
+    }
+    println!("только список для журнала запусков: {:?}", start.elapsed() / 50);
 
     let mut h = Harness::new(collector.sample().unwrap());
     use_windows_font(&h.ctx);
@@ -993,6 +1142,26 @@ fn english_leaves_no_russian_text() {
     assert!(h.shows("Unsaved data"));
     check(&h, &mut left);
     h.click("Cancel");
+    h.click("Why is it slow?");
+    assert!(h.shows("Watching the computer"));
+    check(&h, &mut left);
+    let mut bad = fake();
+    (bad.cpu, bad.mem_used) = (97.0, 8 << 30);
+    bad.load.disk = Some(load::Disk { busy: 99.0, read: 1.0, write: 1.0 });
+    bad.load.gpu = Some(load::Gpu { busy: 99.0, temperature: Some(95.0), ..Default::default() });
+    // Прежний спокойный замер должен уйти из среднего.
+    for _ in 0..10 {
+        assert!(h.out.send(Ok(bad.clone())));
+        h.settle();
+    }
+    assert!(h.shows("The disk is 99% busy") && h.shows("Memory is 100% full"), "{:?}", h.texts);
+    check(&h, &mut left);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.click("History");
+    h.click("Launches");
+    assert!(h.shows("Nothing has been started yet"));
+    check(&h, &mut left);
+    h.click("Processor");
     for tab in ["Services", "Startup", "Locked files", "History"] {
         h.click(tab);
         check(&h, &mut left);
@@ -1072,6 +1241,91 @@ fn history_shows_minute_after_click() {
     h.click("Стереть");
     h.click("Стереть всю историю без возврата");
     assert!(h.shows("История стёрта") && h.shows("Нет данных"), "{:?}", h.texts);
+}
+
+#[test]
+fn launches_are_listed_and_searched() {
+    use launches::Seen;
+    let mut h = Harness::new(fake());
+    h.click("История");
+    h.click("Запуски");
+    assert!(h.shows("Пока ничего не запускалось"), "{:?}", h.texts);
+    let seen = |pid: u32, created: i64, parent: u32, name: &str| Seen { key: ProcKey { pid, created }, parent, name: name.into() };
+    let start = 134_000_000_000_000_000;
+    let about = |key: ProcKey| match key.pid {
+        // Файла нет, поэтому Проводник в тесте не открывается.
+        7 => (Some("C:\\нет такой папки\\flash.exe".to_owned()), "flash.exe --quiet".into()),
+        _ => (None, "".into()),
+    };
+    {
+        let mut log = rules::lock(&h.app.shared.launches);
+        log.step(vec![seen(5, 1, 0, "explorer.exe")], start, about);
+        log.step(vec![seen(5, 1, 0, "explorer.exe"), seen(7, start, 5, "flash.exe"), seen(8, start + 1, 99, "long.exe")], start + 1, about);
+        log.step(vec![seen(5, 1, 0, "explorer.exe"), seen(8, start + 1, 99, "long.exe")], start + 4_000_000, about);
+    }
+    h.settle();
+    for text in ["flash.exe", "explorer.exe", "0,4 с", "flash.exe --quiet", "long.exe", "работает", "уже закрыт", "Записей: 2"] {
+        assert!(h.shows(text), "{text}: {:?}", h.texts);
+    }
+    h.click("flash.exe");
+    assert!(h.shows("C:\\нет такой папки\\flash.exe"));
+    h.click_with("flash.exe", PointerButton::Secondary);
+    h.click("Показать в процессах");
+    assert!(h.app.tab == Tab::History);
+    h.click_at(Pos2::new(300.0, 640.0), PointerButton::Primary);
+    h.app.history.filter = "QUIET".into();
+    h.settle();
+    assert!(h.shows("Записей: 1") && !h.shows("long.exe"), "{:?}", h.texts);
+    h.app.history.filter.clear();
+    h.click("Очистить");
+    assert!(h.shows("Пока ничего не запускалось"));
+    // Обратно к нагрузке.
+    h.click("Память");
+    assert!(!h.shows("Ловить запуски") && h.shows("Нет данных"), "{:?}", h.texts);
+}
+
+#[test]
+fn doctor_explains_and_shows_the_culprit() {
+    let mut busy = fake();
+    (busy.cpu, busy.mem_used) = (97.0, 5 << 30);
+    busy.processes[1].cpu = 80.0;
+    let mut h = Harness::new(busy.clone());
+    h.click("Почему тормозит?");
+    assert!(h.shows("Смотрю на компьютер несколько секунд"), "{:?}", h.texts);
+    for _ in 0..3 {
+        assert!(h.out.send(Ok(busy.clone())));
+        h.settle();
+    }
+    assert!(h.shows("Процессор занят на 97%") && h.shows("beta.exe: 80%"), "{:?}", h.texts);
+    // Пока окошко открыто, клавиши списка не работают.
+    h.app.selected = Some(busy.processes[0].key);
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(h.app.confirm.is_none());
+    h.click("Показать в списке");
+    assert!(!h.app.doctor.open && h.order() == [900_020], "{:?}", h.order());
+
+    let mut h = Harness::new(fake());
+    for _ in 0..3 {
+        assert!(h.out.send(Ok(fake())));
+        h.settle();
+    }
+    h.click("Почему тормозит?");
+    assert!(h.shows("Сейчас ничего не мешает") && h.shows("память 50%"), "{:?}", h.texts);
+    h.click("Закрыть");
+    assert!(!h.shows("Сейчас ничего не мешает"));
+}
+
+#[test]
+fn new_startup_item_is_marked() {
+    let mut h = Harness::new(fake());
+    h.click("Автозагрузка");
+    h.wait_for("Включено");
+    assert!(!h.texts.iter().any(|(text, _)| text == "новое"));
+    if let Some(entry) = h.app.autostart.first() {
+        rules::lock(&h.app.shared.fresh).insert(entry.id());
+        h.settle();
+        assert!(h.texts.iter().any(|(text, _)| text == "новое"), "{:?}", h.texts);
+    }
 }
 
 #[test]
