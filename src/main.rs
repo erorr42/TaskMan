@@ -3,6 +3,7 @@
 mod admin;
 mod archive;
 mod autostart;
+mod crash;
 mod details;
 mod export;
 mod feed;
@@ -25,6 +26,7 @@ mod run;
 mod shell;
 mod shortcut;
 mod sign;
+mod single;
 mod store;
 mod sys;
 mod tabs;
@@ -34,7 +36,10 @@ mod traffic;
 mod tray;
 mod window;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -132,7 +137,22 @@ fn window_title(is_admin: bool) -> &'static str {
     }
 }
 
-fn main() -> Result<(), winit::error::EventLoopError> {
+fn main() -> ExitCode {
+    let log = prefs::path().map(|file| file.with_file_name("crash.log"));
+    crash::watch("TaskMan", log, || {
+        limits::lift();
+        traffic::stop();
+    });
+    match work() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            crash::tell(&say!("Не удалось открыть окно: {error}", "Could not open the window: {error}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn work() -> Result<(), Box<dyn std::error::Error>> {
     admin::wait_for_previous(std::env::args());
     let is_admin = admin::is_admin();
     if is_admin {
@@ -146,13 +166,27 @@ fn main() -> Result<(), winit::error::EventLoopError> {
     let file = prefs::path();
     let saved = file.as_deref().map(prefs::load).unwrap_or_default();
     lang::set_english(saved.english);
+    let Some(_only) = single::claim(is_admin) else { return Ok(()) };
     let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
     app.use_prefs(&saved);
     app.is_admin = is_admin;
     use_windows_font(&ctx);
     use_style(&ctx, app.animate);
     let journal = Arc::clone(&app.shared.journal);
-    let (size, maximized) = window::run(
+    let app = Rc::new(RefCell::new(app));
+    let leave = {
+        let app = Rc::clone(&app);
+        move |(size, maximized): window::Shape| {
+            traffic::stop();
+            journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
+            // Занято, только если Windows выключается посреди кадра: тогда останутся прежние настройки.
+            if let (Some(file), Ok(app)) = (&file, app.try_borrow()) {
+                // Сообщить об ошибке уже негде; в следующий раз будет обычный вид.
+                let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
+            }
+        }
+    };
+    let shape = window::run(
         window::Settings {
             title: window_title(is_admin),
             size: saved.size,
@@ -163,17 +197,13 @@ fn main() -> Result<(), winit::error::EventLoopError> {
         },
         ctx,
         move |handle| hwnd.store(handle, Ordering::Relaxed),
-        |ui| app.show(ui),
+        leave.clone(),
+        |ui| app.borrow_mut().show(ui),
     )?;
     if let Some(tray) = tray.get() {
         tray.remove();
     }
-    traffic::stop();
-    journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
-    if let Some(file) = &file {
-        // Окно уже закрыто, сообщить об ошибке негде; в следующий раз будет обычный вид.
-        let _ = prefs::save(file, &Prefs { maximized, ..app.prefs(size) });
-    }
+    leave(shape);
     Ok(())
 }
 

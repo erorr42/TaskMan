@@ -47,6 +47,8 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 ## Good to know
 
 - Nothing is sent to the internet. Settings are stored in `%APPDATA%\taskman\settings.txt`.
+- Only one window can be open: starting TaskMan again shows it. If TaskMan is open without administrator rights and you start it as administrator, the new window replaces the old one.
+- If the program closes because of an error, it says so and leaves the details in `%APPDATA%\taskman\crash.log`. They are not sent anywhere.
 - The processor limit is shared by the program and everything it starts, and is lifted when TaskMan closes. The choice of cores lasts until the program itself closes. Parts of Windows cannot be limited.
 - History is recorded while the program is open and kept for 7 days on this computer only, in `%APPDATA%\taskman\history`. The History tab has a button to erase it.
 - Frames per second need administrator rights. TaskMan counts the frame records Windows itself keeps and does not touch the game.

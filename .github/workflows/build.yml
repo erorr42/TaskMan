@@ -72,6 +72,9 @@ jobs:
               $app.Refresh()
               if ($app.MainWindowHandle -eq 0) { throw "${exe}: окно не появилось" }
               Stop-Process -Id $app.Id -Force
+              # Окно с сообщением о сбое — тоже окно, поэтому проверяется ещё и журнал.
+              $log = "$env:APPDATA\taskman\crash.log"
+              if (Test-Path $log) { throw "${exe}: $(Get-Content $log -Raw)" }
               "$($zip.Name): окно открылось"
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

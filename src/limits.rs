@@ -2,14 +2,15 @@
 //!
 //! Долю процессора ограничивает «задание» Windows (job object). Процесс остаётся в нём до
 //! своего закрытия вместе со всеми, кого он запустит, поэтому предел у них общий. При закрытии
-//! TaskMan предел снимается: иначе снять его было бы уже нечем.
+//! TaskMan предел снимается, даже если программа упала: иначе снять его было бы уже нечем.
 
 use std::collections::HashSet;
 use std::mem::offset_of;
 use std::ptr::null;
+use std::sync::{Mutex, PoisonError};
 
 use egui::{Align, Layout, RichText};
-use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
     JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -28,6 +29,36 @@ pub const LIMIT: Text = Text("Ограничить процессор…", "Limi
 
 const PERCENTS: [u32; 5] = [5, 10, 25, 50, 75];
 
+/// Дескрипторы всех заданий. При сбое до самих `Limits` уже не добраться.
+static JOBS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Снимает все пределы. Никого не ждёт, поэтому годится и для сбоя.
+pub fn lift() {
+    if let Ok(jobs) = JOBS.try_lock() {
+        for &job in jobs.iter() {
+            let _ = set_rate(job as HANDLE, None);
+        }
+    }
+}
+
+fn write<T>(job: HANDLE, class: JOBOBJECTINFOCLASS, value: &T) -> Result<(), String> {
+    let size = size_of::<T>() as u32;
+    // SAFETY: `value` живёт до конца вызова, размер настоящий.
+    let ok = unsafe { SetInformationJobObject(job, class, std::ptr::from_ref(value).cast(), size) };
+    if ok == 0 { Err(sys::last_error()) } else { Ok(()) }
+}
+
+/// Предел в сотых долях процента от всего процессора; `None` снимает его.
+fn set_rate(job: HANDLE, rate: Option<u32>) -> Result<(), String> {
+    let on = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+    write(job, JobObjectCpuRateControlInformation, &JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: if rate.is_some() { on } else { 0 },
+        Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+            CpuRate: rate.map_or(0, |r| r.clamp(1, 10_000)),
+        },
+    })
+}
+
 struct Job {
     handle: Handle,
     /// `None` — предел снят, но процессы из задания уже не выходят.
@@ -42,31 +73,16 @@ impl Job {
             return Err(sys::last_error());
         }
         let job = Self { handle: Handle(raw), percent: None };
+        JOBS.lock().unwrap_or_else(PoisonError::into_inner).push(raw as isize);
         // Иначе программам, которые выводят дочерний процесс из задания, Windows отказала бы в запуске.
         let mut allowed = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         allowed.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        job.write(JobObjectExtendedLimitInformation, &allowed)?;
+        write(raw, JobObjectExtendedLimitInformation, &allowed)?;
         Ok(job)
     }
 
-    fn write<T>(&self, class: JOBOBJECTINFOCLASS, value: &T) -> Result<(), String> {
-        let size = size_of::<T>() as u32;
-        // SAFETY: `value` живёт до конца вызова, размер настоящий.
-        let ok = unsafe {
-            SetInformationJobObject(self.handle.0, class, std::ptr::from_ref(value).cast(), size)
-        };
-        if ok == 0 { Err(sys::last_error()) } else { Ok(()) }
-    }
-
-    /// Предел в сотых долях процента от всего процессора; `None` снимает его.
     fn set_rate(&self, rate: Option<u32>) -> Result<(), String> {
-        let on = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-        self.write(JobObjectCpuRateControlInformation, &JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
-            ControlFlags: if rate.is_some() { on } else { 0 },
-            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
-                CpuRate: rate.map_or(0, |r| r.clamp(1, 10_000)),
-            },
-        })
+        set_rate(self.handle.0, rate)
     }
 
     fn holds(&self, process: &Handle) -> bool {
@@ -107,6 +123,9 @@ impl Drop for Job {
         if self.percent.is_some() {
             let _ = self.set_rate(None);
         }
+        // Дескриптор закроется сразу после этого, и под его номером может появиться что угодно.
+        let own = self.handle.0 as isize;
+        JOBS.lock().unwrap_or_else(PoisonError::into_inner).retain(|job| *job != own);
     }
 }
 
@@ -400,6 +419,13 @@ mod tests {
         assert_eq!((limits.get(a), limits.get(b)), (Some(2), Some(1)));
         assert!(limits.set(&[a, b], None).is_empty());
         assert_eq!((limits.get(a), limits.get(b)), (None, None));
+        assert!(limits.set(&[a, b], Some(1)).is_empty());
+        // TaskMan упал: предел снимается без самих `Limits`.
+        lift();
+        std::thread::sleep(Duration::from_millis(300));
+        let fallen = load(a);
+        println!("после сбоя {fallen:.2}");
+        assert!(fallen > one * 2.0, "предел остался: {fallen} против {one}");
         assert!(limits.set(&[a, b], Some(1)).is_empty());
         // TaskMan закрылся: предел снят.
         drop(limits);
