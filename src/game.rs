@@ -31,9 +31,9 @@ pub const GAME_MODE: Text = Text("Игровой режим", "Game mode");
 const PATIENCE: u32 = 5;
 
 /// Разговоры, запись и музыка: если их замедлить, это слышно.
-const LEAVE: [&str; 14] = [
+const LEAVE: [&str; 16] = [
     "discord.exe", "obs64.exe", "obs32.exe", "ts3client_win64.exe", "teamspeak.exe", "zoom.exe", "ms-teams.exe",
-    "skype.exe", "telegram.exe", "spotify.exe", "steam.exe", "nvidia overlay.exe", "voicemeeter.exe", "medal.exe",
+    "skype.exe", "telegram.exe", "spotify.exe", "яндекс музыка.exe", "aimp.exe", "steam.exe", "nvidia overlay.exe", "voicemeeter.exe", "medal.exe",
 ];
 /// По этим словам узнаётся античит. Его не показываем и не трогаем никогда.
 const ANTICHEAT: [&str; 7] = ["battleye", "beservice", "easyanticheat", "anticheat", "vgtray", "faceit", "_be.exe"];
@@ -560,6 +560,7 @@ mod tests {
         // Обычный выбор не хранится.
         mode.choose(&"sync.exe".into(), Quiet);
         mode.choose(&"discord.exe".into(), Choice::Leave);
+        assert_eq!(mode.choice(&group_key("Яндекс Музыка.exe")), Choice::Leave);
         assert!(mode.choices.is_empty());
     }
 
