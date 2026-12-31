@@ -62,20 +62,34 @@ fn is_shared() -> bool {
 pub mod tests {
     use super::*;
     use crate::sys::Handle;
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
     use windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
-    /// Какую часть одного ядра процесс занимает. `None`, если такты на этом компьютере не годятся.
-    pub fn load(process: &Handle, time: Duration) -> Option<f64> {
+    /// Какую часть одного ядра процесс занимает. На виртуальной машине без счётчика — по времени Windows.
+    pub fn load(process: &Handle, time: Duration) -> f64 {
         let cycles = || {
             let mut cycles = 0;
             // SAFETY: дескриптор действителен, указатель ведёт на локальную переменную.
             assert!(unsafe { QueryProcessCycleTime(process.0, &mut cycles) } != 0);
             cycles
         };
-        let (from, before) = (now()?, cycles());
+        let worked = || {
+            let mut times = [FILETIME::default(); 4];
+            let [created, exited, kernel, user] = &mut times;
+            // SAFETY: дескриптор действителен, указатели ведут на локальные переменные.
+            assert!(unsafe { GetProcessTimes(process.0, created, exited, kernel, user) } != 0);
+            let long = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            (long(&times[2]) + long(&times[3])) as f64 / 1e7
+        };
+        let (start, seconds) = (Instant::now(), worked());
+        let (from, before) = (now(), cycles());
         std::thread::sleep(time);
-        let (after, to) = (cycles(), now()?);
-        Some((after - before) as f64 / (to - from) as f64)
+        let (after, to) = (cycles(), now());
+        match from.zip(to) {
+            Some((from, to)) => (after - before) as f64 / (to - from) as f64,
+            None => (worked() - seconds) / start.elapsed().as_secs_f64(),
+        }
     }
 
     #[test]

@@ -425,7 +425,7 @@ pub mod tests {
     /// Какую часть одного ядра процесс занимает.
     fn load(key: ProcKey) -> f64 {
         let process = Handle::open(key, 0).unwrap();
-        crate::cycles::tests::load(&process, Duration::from_millis(900)).expect("такты не годятся")
+        crate::cycles::tests::load(&process, Duration::from_millis(900))
     }
 
     #[test]
