@@ -920,7 +920,7 @@ fn pictures() {
         };
         s
     };
-    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light"), (Theme::Dark, "slow"), (Theme::Dark, "launches"), (Theme::Light, "history")] {
+    for (theme, name) in [(Theme::Dark, "dark"), (Theme::Light, "light"), (Theme::Dark, "slow"), (Theme::Dark, "launches"), (Theme::Light, "history"), (Theme::Dark, "game")] {
         let mut h = Harness::new(snapshot(0.0, false));
         use_windows_font(&h.ctx);
         use_style(&h.ctx, false);
@@ -934,6 +934,23 @@ fn pictures() {
         canvas.resize(SIZE.x as usize, SIZE.y as usize);
         match name {
             "slow" => h.app.doctor.open = true,
+            "game" => {
+                let sync = tr("Облачный диск", "Cloud drive");
+                let rows = [
+                    ("game.exe", "Star Harvest", 18.0, 5320),
+                    ("browser.exe", tr("Браузер", "Browser"), 7.0, 1910),
+                    ("editor.exe", tr("Фоторедактор", "Photo editor"), 3.0, 1480),
+                    ("discord.exe", "Discord", 1.0, 410),
+                    ("spotify.exe", "Spotify", 1.0, 260),
+                    ("sync.exe", sync, 3.0, 230),
+                    ("mail.exe", tr("Почта", "Mail"), 0.0, 190),
+                    ("printer.exe", tr("Помощник принтера", "Printer helper"), 0.0, 85),
+                ];
+                h.app.game = Some(game::Dialog::pretend("game.exe", &rows));
+                for file in ["sync.exe", "printer.exe"] {
+                    rules::lock(&h.app.shared.game).choose(&file.into(), game::Choice::Freeze);
+                }
+            }
             "history" => {
                 h.app.tab = Tab::History;
                 let now = journal::minute_now();

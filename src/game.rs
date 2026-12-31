@@ -391,6 +391,20 @@ pub struct Dialog {
     rows: Vec<Row>,
 }
 
+#[cfg(test)]
+impl Dialog {
+    /// Для картинки в описании: файл, название, процессор и память в МБ.
+    pub fn pretend(game: &str, rows: &[(&str, &str, f32, u64)]) -> Self {
+        let row = |&(file, title, cpu, memory): &(&str, &str, f32, u64)| Row {
+            program: group_key(file),
+            title: title.into(),
+            cpu,
+            memory: memory << 20,
+        };
+        Self { game: Some(group_key(game)), rows: rows.iter().map(row).collect() }
+    }
+}
+
 impl App {
     pub fn open_game(&mut self) {
         let mut rows: HashMap<Arc<str>, (Row, f32)> = HashMap::new();

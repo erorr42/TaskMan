@@ -15,6 +15,7 @@ consists of a single file and needs no installation.
 - **Freezing:** pause a program without closing it and let it continue later from the same point.
 - **History:** what loaded the processor, memory, disk, network and graphics card over the last 7 days, even while minimized. Right-click a program to open its folder, even after it was closed. The history can be saved as a CSV table for Excel.
 - **“Why is it slow?”:** a button that tells in plain words what is in the way right now: the processor, memory, disk, a hot graphics card or a program that hangs, and which program is to blame.
+- **Game mode:** the gamepad button at the top. While a game runs, other programs get less of the processor, and the ones you choose can be frozen. When the game closes, everything goes back to how it was. TaskMan does not touch the game itself or the anti-cheat.
 - **Launch log:** what was opened and closed, how long it ran and what started it. Helps to find out which window flashed and disappeared. It is on the History tab, under “Launches”.
 - **Details:** path, command line, user, rights and what started the process.
 - **Network:** the addresses each program is connected to and the ports it uses. If a port is busy, type its number into the search.
@@ -33,6 +34,8 @@ consists of a single file and needs no installation.
 - **Tray icon:** shows processor load while the window is minimized.
 
 ![Why is it slow](docs/slow-en.png)
+
+![Game mode](docs/game-en.png)
 
 The data in the pictures is made up.
 
@@ -60,6 +63,8 @@ The program has been tested on 64-bit Windows 10 22H2. It should also work on Wi
 - Only one window can be open: starting TaskMan again shows it. If TaskMan is open without administrator rights and you start it as administrator, the new window replaces the old one.
 - If the program closes because of an error, it says so and leaves the details in `%APPDATA%\taskman\crash.log`. They are not sent anywhere.
 - The processor limit is shared by the program and everything it starts, and is lifted when TaskMan closes. The choice of cores lasts until the program itself closes. Parts of Windows cannot be limited.
+- Processor load is counted by the processor's own cycles, so it may differ from Windows Task Manager, which sometimes shows much less than there is. If the cycles do not suit a computer, the usual Windows time is used.
+- What game mode has changed is written to `%APPDATA%\taskman\game.txt`. If TaskMan closes in the middle of a game, it restores everything the next time it starts. A game that is not started yet is recognised when it fills the screen.
 - Rules and warnings work while TaskMan is open, even when minimized. A rule finds a program by its file name.
 - A service cannot be stopped while other running services need it: TaskMan names them but does not stop them itself.
 - The launch log is not written to the disk and disappears when TaskMan closes. The list is normally checked once a second, so shorter launches are visible only with “Catch launches shorter than a second” turned on. What lives for less than 0.2 seconds may be missed even then.
