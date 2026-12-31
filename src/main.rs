@@ -4,6 +4,7 @@ mod admin;
 mod archive;
 mod autostart;
 mod crash;
+mod cycles;
 mod details;
 mod doctor;
 mod export;
@@ -296,6 +297,10 @@ fn collect(
         let mut fps = None;
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
+            if let Some(cores) = meter.cores().filter(|cores| cores.len() == snapshot.cores.len()) {
+                snapshot.cpu = cores.iter().sum::<f32>() / cores.len() as f32;
+                snapshot.cores = cores;
+            }
             meter.gpu_by_process(&mut snapshot.processes);
             launches::take(&shared, &snapshot.processes);
             lock(&shared.rules).apply(&snapshot.processes, &shared.limits);

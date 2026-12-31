@@ -394,7 +394,7 @@ fn core_choice(ui: &mut egui::Ui, limiter: &mut Limiter) {
 pub mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Закрывает процесс, даже если тест упал: иначе он занимал бы ядро впустую.
     pub struct Busy(Child);
@@ -425,9 +425,7 @@ pub mod tests {
     /// Какую часть одного ядра процесс занимает.
     fn load(key: ProcKey) -> f64 {
         let process = Handle::open(key, 0).unwrap();
-        let (start, before) = (Instant::now(), sys::cpu_time(&process).unwrap());
-        std::thread::sleep(Duration::from_millis(900));
-        (sys::cpu_time(&process).unwrap() - before) as f64 / 1e7 / start.elapsed().as_secs_f64()
+        crate::cycles::tests::load(&process, Duration::from_millis(900)).expect("такты не годятся")
     }
 
     #[test]
