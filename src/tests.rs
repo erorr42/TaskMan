@@ -42,7 +42,7 @@ impl Harness {
         // Дольше 0,8 с между нажатием и отпусканием egui считает удержанием, а не щелчком.
         self.time += 0.2;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 680.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(930.0, 680.0))),
             time: Some(self.time),
             dropped_files: std::mem::take(&mut self.dropped),
             hovered_files: self.hovered.clone(),
@@ -455,9 +455,9 @@ fn graph_shows_value_under_pointer() {
     assert!(h.out.send(Ok(second)));
     h.settle();
     // Правый край графика процессора — последний замер, на шаг левее — предыдущий.
-    let step = 167.2 / (graphs::SPAN - 1) as f32;
+    let step = 173.2 / (graphs::SPAN - 1) as f32;
     let title = h.position("Процессор");
-    let right = 8.0 + 167.0;
+    let right = 8.0 + 173.0;
     for (x, text) in [(right, "73% сейчас"), (right - step, "11%, 1 с назад")] {
         h.frame(vec![Event::PointerMoved(Pos2::new(x, title.y + 50.0))]);
         h.settle();
@@ -535,7 +535,7 @@ fn restored_window_catches_up_at_once() {
     assert_eq!(h.order(), [900_020, 900_030, 900_010]);
     assert!(h.shows("99%"));
     // График за время, пока окно было свёрнуто, не прервался.
-    h.frame(vec![Event::PointerMoved(Pos2::new(8.0 + 167.2 / 2.0, 100.0))]);
+    h.frame(vec![Event::PointerMoved(Pos2::new(8.0 + 173.2 / 2.0, 100.0))]);
     h.settle();
     assert!(h.shows("30 с назад") || h.shows("29 с назад"), "{:?}", h.texts);
 }
@@ -619,7 +619,7 @@ fn caption_leaves_buttons_alone() {
     let caption = |h: &Harness| h.ctx.data(|d| d.get_temp::<title::Caption>(title::Caption::id())).unwrap();
     let c = caption(&h);
     let solid = |c: &title::Caption, at: Pos2| c.buttons.iter().any(|b| b.contains(at));
-    for id in ["close", "maximize", "minimize", "admin", "pin", "overlay", "graphs", "columns"] {
+    for id in ["close", "maximize", "minimize", "admin", "pin", "overlay", "game", "graphs", "columns"] {
         let at = h.ctx.read_response(egui::Id::unique(id)).unwrap().rect.center();
         assert!(c.bar.contains(at) && solid(&c, at), "{id}");
     }
@@ -1094,7 +1094,7 @@ fn english_leaves_no_russian_text() {
     assert!(h.commands.contains(&title));
     assert!(h.shows("Processes: 3") && h.shows("Processor") && h.shows("100.0 MB"), "{:?}", h.texts);
     check(&h, &mut left);
-    for id in ["minimize", "maximize", "close", "admin", "pin", "overlay", "graphs", "columns"] {
+    for id in ["minimize", "maximize", "close", "admin", "pin", "overlay", "game", "graphs", "columns"] {
         let at = h.ctx.read_response(egui::Id::unique(id)).unwrap().rect.center();
         h.frame(vec![Event::PointerMoved(at)]);
         for _ in 0..6 {
@@ -1142,6 +1142,10 @@ fn english_leaves_no_russian_text() {
     assert!(h.shows("Unsaved data"));
     check(&h, &mut left);
     h.click("Cancel");
+    h.press("game");
+    assert!(h.shows("not started yet"));
+    check(&h, &mut left);
+    h.key(Key::Escape, Modifiers::NONE);
     h.click("Why is it slow?");
     assert!(h.shows("Watching the computer"));
     check(&h, &mut left);
@@ -1230,7 +1234,7 @@ fn history_shows_minute_after_click() {
     h.settle();
     assert!(h.shows("Игра") && h.shows("mail.exe") && h.shows("40.0%") && h.shows("80.0%"), "{:?}", h.texts);
     // Последняя минута у правого края графика.
-    h.click_at(Pos2::new(890.0, 150.0), PointerButton::Primary);
+    h.click_at(Pos2::new(920.0, 150.0), PointerButton::Primary);
     assert!(h.shows("mail.exe") && !h.shows("Игра") && h.shows("20.0%"), "{:?}", h.texts);
     h.click("За всё время");
     assert!(h.shows("Игра"));
@@ -1313,6 +1317,24 @@ fn doctor_explains_and_shows_the_culprit() {
     assert!(h.shows("Сейчас ничего не мешает") && h.shows("память 50%"), "{:?}", h.texts);
     h.click("Закрыть");
     assert!(!h.shows("Сейчас ничего не мешает"));
+}
+
+/// Только окошко: включать режим в тесте нельзя, он коснулся бы программ того, кто за компьютером.
+#[test]
+fn game_mode_offers_and_remembers_choices() {
+    let mut h = Harness::new(Collector::new().sample().unwrap());
+    h.press("game");
+    assert!(h.shows("Другие программы будут меньше мешать игре") && h.shows("ещё не запущена"), "{:?}", h.texts);
+    assert!(!h.app.game_is_on());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.shows("Другие программы будут"));
+    let program: Arc<str> = "a.exe".into();
+    rules::lock(&h.app.shared.game).choose(&program, game::Choice::Freeze);
+    let prefs = h.app.prefs([1000.0, 700.0]);
+    assert_eq!(prefs.game, [(Arc::clone(&program), game::Choice::Freeze)]);
+    let mut other = Harness::new(fake());
+    other.app.use_prefs(&prefs);
+    assert_eq!(rules::lock(&other.app.shared.game).choice(&program), game::Choice::Freeze);
 }
 
 #[test]

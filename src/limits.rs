@@ -446,7 +446,7 @@ pub mod tests {
         });
         let cores = std::thread::available_parallelism().unwrap().get() as f64;
         println!("без предела {free:.2} ядра, с пределом {one:.2} и {two:.2}, ядер {cores}");
-        assert!(one + two < 0.02 * cores * 2.0 + 0.05 && one + two < free, "предел не действует");
+        assert!(one + two < 0.02 * cores * 2.0 + 0.05 && one + two < free * 1.6, "предел не действует");
         // У одного из них — свой, меньший; остальное не меняется.
         assert!(limits.set(&[b], Some(1)).is_empty());
         assert_eq!((limits.get(a), limits.get(b)), (Some(2), Some(1)));

@@ -52,11 +52,11 @@ impl App {
         };
         let controls = [place(CONTROL + 2.0), place(CONTROL), place(CONTROL)];
         let line = place(9.0).center().x;
-        let tools = [(); 5].map(|()| place(TOOL));
+        let tools = [(); 6].map(|()| place(TOOL));
 
         let tabs = Rect::from_min_max(
             pos2(bar.left() + 40.0, bar.top()),
-            pos2(tools[4].left() - 4.0, bar.bottom()),
+            pos2(tools[5].left() - 4.0, bar.bottom()),
         );
         let builder = egui::UiBuilder::new()
             .max_rect(tabs)
@@ -77,8 +77,16 @@ impl App {
         ui.data_mut(|d| d.insert_temp(Caption::id(), Caption { bar, buttons }));
     }
 
-    fn tools(&mut self, ui: &mut Ui, [admin, pin, mini, graphs, columns]: [Rect; 5]) {
+    fn tools(&mut self, ui: &mut Ui, [admin, pin, mini, game, graphs, columns]: [Rect; 6]) {
         self.admin_button(ui, admin);
+
+        let (look, hint) = match self.game_is_on() {
+            true => (Look::On, tr("Игровой режим включён", "Game mode is on")),
+            false => (Look::Plain, tr("Игровой режим: другие программы не мешают игре", "Game mode: other programs do not disturb the game")),
+        };
+        if button(ui, "game", game, hint, look, draw_gamepad).clicked() {
+            self.open_game();
+        }
 
         let (look, hint) = match self.on_top {
             true => (Look::On, tr("Не держать поверх других окон", "Stop keeping on top")),
@@ -310,6 +318,14 @@ fn draw_overlay(p: &Painter, c: Pos2, s: Stroke) {
     frame(p, c, vec2(15.0, 12.0), 3.0, s);
     let strip = Rect::from_center_size(c + vec2(0.0, -2.0), vec2(9.0, 3.0));
     p.rect_filled(strip, 1.0, s.color);
+}
+
+fn draw_gamepad(p: &Painter, c: Pos2, s: Stroke) {
+    frame(p, c, vec2(16.0, 10.0), 5.0, s);
+    line(p, c, &[(-6.0, 0.0), (-2.0, 0.0)], s);
+    line(p, c, &[(-4.0, -2.0), (-4.0, 2.0)], s);
+    p.circle_filled(c + vec2(3.0, 1.0), 1.1, s.color);
+    p.circle_filled(c + vec2(5.5, -1.0), 1.1, s.color);
 }
 
 fn draw_graphs(p: &Painter, c: Pos2, s: Stroke) {

@@ -10,6 +10,7 @@ mod doctor;
 mod export;
 mod feed;
 mod frames;
+mod game;
 mod graphs;
 mod guard;
 mod icons;
@@ -63,6 +64,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use doctor::{Doctor, WHY_SLOW};
 use feed::{Input, Output, feed};
+use game::GameMode;
 use graphs::{Graphs, speed};
 use journal::{History, Journal};
 use limits::{LIMIT, Limiter, Limits};
@@ -155,6 +157,7 @@ fn main() -> ExitCode {
     let log = prefs::path().map(|file| file.with_file_name("crash.log"));
     crash::watch("TaskMan", log, || {
         limits::lift();
+        game::lift();
         traffic::stop();
     });
     match work() {
@@ -181,6 +184,8 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     let saved = file.as_deref().map(prefs::load).unwrap_or_default();
     lang::set_english(saved.english);
     let Some(_only) = single::claim(is_admin) else { return Ok(()) };
+    // Замороженное прошлой копией просыпается, даже если она упала.
+    game::recover();
     let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
     app.use_prefs(&saved);
     app.is_admin = is_admin;
@@ -192,6 +197,7 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
         let app = Rc::clone(&app);
         move |(size, maximized): window::Shape| {
             traffic::stop();
+            game::lift();
             journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
             // Занято, только если Windows выключается посреди кадра: тогда останутся прежние настройки.
             if let (Some(file), Ok(app)) = (&file, app.try_borrow()) {
@@ -329,6 +335,11 @@ fn collect(
         {
             let _ = tray.set(new);
         }
+        let over = sample.as_ref().ok().and_then(|snapshot| lock(&shared.game).tick(&snapshot.processes));
+        if let (Some(tray), Some(title)) = (tray.get(), over) {
+            let (title, text) = game::notice(&title);
+            tray.notify(title, text);
+        }
         if let (Some(tray), Ok(snapshot)) = (tray.get(), &sample) {
             let alert = lock(&shared.rules).alert.clone();
             let passed = std::mem::replace(&mut sampled, Instant::now()).elapsed().as_secs_f32();
@@ -368,6 +379,7 @@ struct Shared {
     rules: Arc<Mutex<Rules>>,
     limits: Arc<Mutex<Limits>>,
     launches: Arc<Mutex<Launches>>,
+    game: Arc<Mutex<GameMode>>,
     /// За запусками следит отдельный поток, пять раз в секунду.
     quick: Arc<AtomicBool>,
     /// Новые записи автозагрузки, о которых сообщили в этот раз.
@@ -462,6 +474,8 @@ struct App {
     /// Открыто окошко с правилами.
     show_rules: bool,
     doctor: Doctor,
+    /// Открытое окошко игрового режима.
+    game: Option<game::Dialog>,
     run: Option<run::Run>,
     last_command: String,
     /// Программа запущена с правами администратора.
@@ -545,6 +559,7 @@ impl App {
             update: Update::new(REPO),
             show_rules: false,
             doctor: Doctor::default(),
+            game: None,
             run: None,
             last_command: String::new(),
             is_admin: false,
@@ -579,6 +594,7 @@ impl App {
             rules.alert = prefs.alert.clone();
         }
         launches::set_quick(&self.shared, prefs.quick);
+        lock(&self.shared.game).choices = prefs.game.iter().cloned().collect();
         self.dirty = true;
     }
 
@@ -627,6 +643,11 @@ impl App {
             rules,
             alert,
             quick: self.shared.quick.load(Ordering::Relaxed),
+            game: {
+                let mut choices: Vec<_> = lock(&self.shared.game).choices.iter().map(|(p, c)| (Arc::clone(p), *c)).collect();
+                choices.sort_by(|a, b| a.0.cmp(&b.0));
+                choices
+            },
         }
     }
 
@@ -1494,6 +1515,7 @@ impl App {
             && self.limiter.is_none()
             && !self.show_rules
             && !self.doctor.open
+            && self.game.is_none()
             && self.tab == Tab::Processes
             && !ctx.egui_wants_keyboard_input()
         {
@@ -1530,6 +1552,7 @@ impl App {
         self.limits_dialog(&ctx);
         self.rules_dialog(&ctx);
         self.doctor_dialog(&ctx);
+        self.game_dialog(&ctx);
         self.run_dialog(&ctx);
         drop_hint(&ctx);
     }

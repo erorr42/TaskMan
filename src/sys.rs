@@ -239,7 +239,7 @@ impl Collector {
 
         let mut processes = Vec::with_capacity(self.previous.len() + 16);
         let mut current = HashMap::with_capacity(self.previous.len() + 16);
-        let mut total_cpu = 0.0;
+        let (mut total_cpu, mut sum) = (0.0f32, 0.0f32);
         let base = self.buffer.as_ptr().cast::<u8>();
         let mut offset = 0usize;
 
@@ -285,14 +285,15 @@ impl Collector {
 
             if key.pid == 0 {
                 // PID 0 — «бездействие»: всё, что не он, и есть загрузка.
-                // Такты бездействия не считаются, пока ядро спит, поэтому с ними общее берётся иначе.
-                if passed.is_none() && elapsed.is_some() && prev.is_some() {
+                if elapsed.is_some() && prev.is_some() {
+                    // Тактов у спящего ядра нет, поэтому у бездействия верно только время.
+                    let cpu = prev.zip(elapsed).map_or(0.0, |(p, dt)| {
+                        ((cpu_time - p.cpu_time).max(0) as f64 / 1e7 / dt / self.cores * 100.0) as f32
+                    });
                     total_cpu = (100.0 - cpu).clamp(0.0, 100.0);
                 }
             } else {
-                if passed.is_some() {
-                    total_cpu += cpu;
-                }
+                sum += cpu;
                 processes.push(Process {
                     key,
                     parent: raw.parent_pid as u32,
@@ -322,7 +323,8 @@ impl Collector {
         let (mem_used, mem_total) = memory_status();
         Ok(Snapshot {
             processes,
-            cpu: total_cpu.min(100.0),
+            // Время бывает занижено, а в сумме программ нет тех, что открылись и закрылись между замерами.
+            cpu: total_cpu.max(sum).min(100.0),
             cores,
             mem_used,
             mem_total,

@@ -1,14 +1,16 @@
 //! Настройки между запусками: размер окна, сортировка и вид списка.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::game::{CHOICES, Choice};
 use crate::lang;
-use crate::model::{Mode, SortBy};
+use crate::model::{Mode, SortBy, group_key};
 use crate::rules::{Alert, LOADS, MEMORY, MINUTES, Rule};
 use crate::overlay::{ITEMS, Item, Look, MAX_TRANSPARENCY, SIZES};
 
 /// Уже вкладки не поместились бы рядом с кнопками.
-pub const MIN_SIZE: [f64; 2] = [890.0, 400.0];
+pub const MIN_SIZE: [f64; 2] = [925.0, 400.0];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
@@ -32,6 +34,8 @@ pub struct Prefs {
     pub alert: Alert,
     /// Журнал запусков ловит и те, что короче секунды.
     pub quick: bool,
+    /// Что делать с программами в игровом режиме, если выбрано не обычное.
+    pub game: Vec<(Arc<str>, Choice)>,
 }
 
 impl Default for Prefs {
@@ -62,6 +66,7 @@ impl Default for Prefs {
             rules: Vec::new(),
             alert: Alert::default(),
             quick: false,
+            game: Vec::new(),
         }
     }
 }
@@ -174,6 +179,14 @@ fn parse(text: &str) -> Prefs {
                 prefs.alert.memory_percent = known.unwrap_or(prefs.alert.memory_percent);
             }
             "alert_startup" => prefs.alert.startup = value.parse().unwrap_or(prefs.alert.startup),
+            // У каждой программы своя строка. Черта в имени файла невозможна.
+            "game" => {
+                let choice = |text: &str| CHOICES.iter().find(|(_, _, name)| *name == text).map(|(choice, ..)| *choice);
+                let parts = value.split_once('|').and_then(|(program, text)| Some((program.trim(), choice(text.trim())?)));
+                if let Some((program, choice)) = parts.filter(|(program, _)| !program.is_empty()) {
+                    prefs.game.push((group_key(program), choice));
+                }
+            }
             "quick_launches" => prefs.quick = value.parse().unwrap_or(prefs.quick),
             "columns" => {
                 let shown: Vec<&str> = value.split(',').map(str::trim).collect();
@@ -225,6 +238,10 @@ fn to_text(prefs: &Prefs) -> String {
     ]
     .into_iter()
     .chain(prefs.rules.iter().map(|rule| ("rule", rule.to_text())))
+    .chain(prefs.game.iter().map(|(program, choice)| {
+        let name = CHOICES.iter().find(|(known, ..)| known == choice).map_or("", |(_, _, name)| name);
+        ("game", format!("{program}|{name}"))
+    }))
     .map(|(key, value)| format!("{key}={value}\n"))
     .collect()
 }
@@ -267,6 +284,7 @@ mod tests {
                     rules: ["a.exe|25|-|-", "b=1.exe|-|f|32"].iter().filter_map(|r| Rule::parse(r)).collect(),
                     alert: Alert { on: true, load: 25, minutes: 15, memory: true, memory_percent: 95, startup: false },
                     quick: true,
+                    game: vec![("a=1.exe".into(), Choice::Freeze), ("discord.exe".into(), Choice::Quiet)],
                 };
                 assert_eq!(prefs.rules.len(), 2);
                 save(&file, &prefs).unwrap();
@@ -281,6 +299,7 @@ mod tests {
         assert_eq!(parse(broken), Prefs::default());
         assert_eq!(parse("overlay_place=2147483647,0\noverlay=да\noverlay_size=7\noverlay_transparency=100"), Prefs::default());
         assert_eq!(parse("rule=???\nalert=да\nalert_load=1\nalert_minutes=0\nalert_memory=1\nalert_memory_percent=7\nalert_startup=\nquick_launches=x"), Prefs::default());
+        assert_eq!(parse("game=\ngame=|freeze\ngame=a.exe|что"), Prefs::default());
         assert_eq!(parse("rule=a|5|-|-\nrule=A|9|-|-").rules.len(), 1);
         assert_eq!(parse("columns=???").columns, [SortBy::Name]);
         assert_eq!(parse("width=99999999\nheight=inf").size, Prefs::default().size);
