@@ -13,8 +13,10 @@ use crate::autostart::{Entry, Loader};
 use crate::icons::IconId;
 use crate::locks::{Check, Holder, Report};
 use crate::names::Names;
+use crate::services::SERVICES;
 use crate::sys::ProcKey;
-use crate::{App, Confirm, admin, icon, kill_button, title};
+use crate::rules::lock;
+use crate::{ACCENT, App, Confirm, admin, icon, kill_button, title};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
@@ -23,11 +25,13 @@ pub enum Tab {
     Locks,
     History,
     Network,
+    Services,
 }
 
-pub const TABS: [(Tab, Text); 5] = [
+pub const TABS: [(Tab, Text); 6] = [
     (Tab::Processes, Text("Процессы", "Processes")),
     (Tab::Network, Text("Сеть", "Network")),
+    (Tab::Services, SERVICES),
     (Tab::Autostart, Text("Автозагрузка", "Startup")),
     (Tab::Locks, Text("Кто держит файл", "Locked files")),
     (Tab::History, Text("История", "History")),
@@ -109,6 +113,10 @@ impl App {
             self.network.only = None;
             self.network.refresh();
         }
+        if tab == Tab::Services {
+            self.services.only = None;
+            self.services.refresh(ctx);
+        }
     }
 
     fn ask_autostart(&mut self, ctx: &egui::Context, change: Option<(Entry, bool)>) {
@@ -165,6 +173,7 @@ impl App {
         self.icons.set_scale(ui.ctx().pixels_per_point());
         let mut toggled = None;
         let mut missing = Vec::new();
+        let fresh = lock(&self.shared.fresh).clone();
         TableBuilder::new(ui)
             .striped(true)
             .cell_layout(Layout::left_to_right(Align::Center))
@@ -197,6 +206,10 @@ impl App {
                         }
                         let name = RichText::new(&entry.name);
                         let name = if entry.enabled { name } else { name.weak() };
+                        if !fresh.is_empty() && fresh.contains(&entry.id()) {
+                            let mark = RichText::new(tr("новое", "new")).size(12.0).color(ACCENT);
+                            ui.add(Label::new(mark).selectable(false));
+                        }
                         ui.add(Label::new(name).selectable(false).truncate());
                     });
                     line.col(|ui| {

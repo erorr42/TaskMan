@@ -3,9 +3,11 @@
 //! Живёт в своём потоке со своим невидимым окном: туда Windows присылает щелчки по значку.
 
 use std::cell::{Cell, OnceCell};
+use std::collections::VecDeque;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -17,8 +19,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -50,7 +52,12 @@ const OVERLAY: usize = 3;
 struct Status {
     cpu: u32,
     tip: String,
+    /// Заголовки и тексты уведомлений, которые ещё не показаны.
+    notices: VecDeque<(String, String)>,
 }
+
+/// Сколько значок остаётся ради уведомления, если окно не свёрнуто. Без значка исчезло бы и оно.
+const NOTICE: Duration = Duration::from_secs(20);
 
 pub struct Tray {
     status: Arc<Mutex<Status>>,
@@ -64,6 +71,7 @@ struct State {
     status: Arc<Mutex<Status>>,
     taskbar_created: u32,
     visible: Cell<bool>,
+    noticed: Cell<Option<Instant>>,
     closing: Cell<bool>,
     /// Значок и число, которое на нём нарисовано.
     icon: Cell<(HICON, u32)>,
@@ -87,10 +95,17 @@ impl Tray {
     }
 
     pub fn update(&self, snapshot: &Snapshot) {
-        let status = Status { cpu: snapshot.cpu.round() as u32, tip: tip(snapshot) };
-        *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
+        {
+            let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+            (status.cpu, status.tip) = (snapshot.cpu.round() as u32, tip(snapshot));
+        }
         // SAFETY: сообщение без указателей; окно живёт до конца программы.
         unsafe { PostMessageW(self.window as HWND, UPDATE, 0, 0) };
+    }
+
+    /// Уведомление Windows. Появится вместе со следующими цифрами.
+    pub fn notify(&self, title: String, text: String) {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner).notices.push_back((title, text));
     }
 
     /// Без этого после выхода значок висел бы возле часов, пока на него не наведут мышь.
@@ -114,6 +129,7 @@ fn run(main: isize, overlay: Arc<Overlay>, status: Arc<Mutex<Status>>, ready: im
                 status,
                 taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                 visible: Cell::new(false),
+                noticed: Cell::new(None),
                 closing: Cell::new(false),
                 icon: Cell::new((null_mut(), 0)),
             });
@@ -189,9 +205,8 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             return unsafe { DefWindowProcW(window, msg, w, l) };
         };
         match msg {
-            // SAFETY: IsIconic допускает любой дескриптор.
-            UPDATE => state.show(window, unsafe { IsIconic(state.main as HWND) } != 0),
-            CLICK if l as u32 == WM_LBUTTONUP => state.open(),
+            UPDATE => state.show(window, state.is_minimized()),
+            CLICK if [WM_LBUTTONUP, NIN_BALLOONUSERCLICK].contains(&(l as u32)) => state.open(),
             CLICK if l as u32 == WM_RBUTTONUP => state.menu(window),
             REMOVE => {
                 state.closing.set(true);
@@ -210,8 +225,18 @@ unsafe extern "system" fn handle(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 }
 
 impl State {
+    fn is_minimized(&self) -> bool {
+        // SAFETY: IsIconic допускает любой дескриптор.
+        unsafe { IsIconic(self.main as HWND) != 0 }
+    }
+
     fn show(&self, window: HWND, visible: bool) {
-        let visible = visible && !self.closing.get();
+        let notice = self.status.lock().unwrap_or_else(PoisonError::into_inner).notices.pop_front();
+        if notice.is_some() {
+            self.noticed.set(Some(Instant::now()));
+        }
+        let noticed = self.noticed.get().is_some_and(|since| since.elapsed() < NOTICE);
+        let visible = (visible || noticed) && !self.closing.get();
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: window,
@@ -235,12 +260,7 @@ impl State {
             self.icon.set((to_icon(&draw(status.cpu, side), side), status.cpu));
         }
         data.hIcon = self.icon.get().0;
-        // Последнее место остаётся нулём.
-        let mut tip = [0; 128];
-        for (to, from) in tip[..127].iter_mut().zip(status.tip.encode_utf16()) {
-            *to = from;
-        }
-        data.szTip = tip;
+        data.szTip = fixed(&status.tip);
         let action = if self.visible.get() { NIM_MODIFY } else { NIM_ADD };
         // SAFETY: структура заполнена; прежний значок уже заменён и больше не нужен.
         unsafe {
@@ -250,13 +270,24 @@ impl State {
                 DestroyIcon(old);
             }
         }
+        if let Some((title, text)) = notice {
+            data.uFlags = NIF_INFO;
+            data.szInfoTitle = fixed(&title);
+            data.szInfo = fixed(&text);
+            data.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+            // SAFETY: структура заполнена, значок уже на месте.
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        }
     }
 
     fn open(&self) {
         // SAFETY: те же сообщения присылает панель задач; дескриптор может быть любым.
         unsafe {
             let main = self.main as HWND;
-            PostMessageW(main, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            // Развёрнутое на весь экран окно от этого сообщения стало бы обычным.
+            if self.is_minimized() {
+                PostMessageW(main, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            }
             // Тест не должен отбирать фокус у того, кто сейчас за компьютером.
             if !cfg!(test) {
                 SetForegroundWindow(main);
@@ -424,6 +455,15 @@ fn bitmap_info(side: usize) -> BITMAPINFO {
     }
 }
 
+/// Текст в отведённом Windows месте; последнее остаётся нулём.
+fn fixed<const N: usize>(text: &str) -> [u16; N] {
+    let mut place = [0; N];
+    for (to, from) in place[..N - 1].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
+    }
+    place
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -435,7 +475,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use windows_sys::Win32::UI::Shell::{NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyWindow, PM_REMOVE, PeekMessageW, WS_MINIMIZE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GWL_STYLE, PM_REMOVE, PeekMessageW, SetWindowLongW, WS_MINIMIZE,
+    };
 
     #[test]
     fn icon_shows_number_and_level() {
@@ -521,6 +563,19 @@ mod tests {
         let shown = on_screen();
         tray.update(&Snapshot { cpu: 43.0, ..Default::default() });
         let still = on_screen();
+        // С уведомлением значок остаётся и при открытом окне.
+        // SAFETY: окно создано этим потоком.
+        unsafe { SetWindowLongW(main, GWL_STYLE, WS_POPUP as i32) };
+        tray.update(&Snapshot::default());
+        let hidden = !on_screen();
+        let (title, text) = crate::rules::notice("проверка.exe", 91.0, &crate::rules::Alert::default());
+        assert!(title.encode_utf16().count() < 64 && text.encode_utf16().count() < 256);
+        tray.notify(title, text);
+        tray.update(&Snapshot::default());
+        let noticed = on_screen();
+        // SAFETY: окно создано этим потоком.
+        unsafe { SetWindowLongW(main, GWL_STYLE, (WS_POPUP | WS_MINIMIZE) as i32) };
+        assert!(hidden && noticed);
         // SAFETY: сообщения идут нашим же окнам.
         unsafe {
             PostMessageW(tray.window as HWND, CLICK, 1, WM_LBUTTONUP as isize);

@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 
 use crate::lang;
 use crate::model::{Mode, SortBy};
+use crate::rules::{Alert, LOADS, MEMORY, MINUTES, Rule};
 use crate::overlay::{ITEMS, Item, Look, MAX_TRANSPARENCY, SIZES};
 
-pub const MIN_SIZE: [f64; 2] = [824.0, 400.0];
+/// Уже вкладки не поместились бы рядом с кнопками.
+pub const MIN_SIZE: [f64; 2] = [890.0, 400.0];
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Prefs {
@@ -26,12 +28,16 @@ pub struct Prefs {
     pub overlay_place: Option<[i32; 2]>,
     pub overlay_look: Look,
     pub english: bool,
+    pub rules: Vec<Rule>,
+    pub alert: Alert,
+    /// Журнал запусков ловит и те, что короче секунды.
+    pub quick: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            size: [900.0, 680.0],
+            size: [980.0, 680.0],
             maximized: false,
             sort: SortBy::Cpu,
             descending: true,
@@ -53,6 +59,9 @@ impl Default for Prefs {
             overlay_place: None,
             overlay_look: Look::default(),
             english: lang::windows_is_english(),
+            rules: Vec::new(),
+            alert: Alert::default(),
+            quick: false,
         }
     }
 }
@@ -146,6 +155,26 @@ fn parse(text: &str) -> Prefs {
                 "en" => prefs.english = true,
                 _ => {}
             },
+            // У каждого правила своя строка.
+            "rule" => prefs.rules.extend(
+                Rule::parse(value).filter(|new| prefs.rules.iter().all(|old| old.program != new.program)),
+            ),
+            "alert" => prefs.alert.on = value.parse().unwrap_or(prefs.alert.on),
+            "alert_load" => {
+                let known = value.parse().ok().filter(|v| LOADS.contains(v));
+                prefs.alert.load = known.unwrap_or(prefs.alert.load);
+            }
+            "alert_minutes" => {
+                let known = value.parse().ok().filter(|v| MINUTES.contains(v));
+                prefs.alert.minutes = known.unwrap_or(prefs.alert.minutes);
+            }
+            "alert_memory" => prefs.alert.memory = value.parse().unwrap_or(prefs.alert.memory),
+            "alert_memory_percent" => {
+                let known = value.parse().ok().filter(|v| MEMORY.contains(v));
+                prefs.alert.memory_percent = known.unwrap_or(prefs.alert.memory_percent);
+            }
+            "alert_startup" => prefs.alert.startup = value.parse().unwrap_or(prefs.alert.startup),
+            "quick_launches" => prefs.quick = value.parse().unwrap_or(prefs.quick),
             "columns" => {
                 let shown: Vec<&str> = value.split(',').map(str::trim).collect();
                 // Без имени список не имеет смысла, оно показано всегда.
@@ -186,8 +215,16 @@ fn to_text(prefs: &Prefs) -> String {
         ("overlay_transparency", look.transparency.to_string()),
         ("overlay_pass_clicks", look.pass_clicks.to_string()),
         ("language", if prefs.english { "en" } else { "ru" }.to_string()),
+        ("alert", prefs.alert.on.to_string()),
+        ("alert_load", prefs.alert.load.to_string()),
+        ("alert_minutes", prefs.alert.minutes.to_string()),
+        ("alert_memory", prefs.alert.memory.to_string()),
+        ("alert_memory_percent", prefs.alert.memory_percent.to_string()),
+        ("alert_startup", prefs.alert.startup.to_string()),
+        ("quick_launches", prefs.quick.to_string()),
     ]
-    .iter()
+    .into_iter()
+    .chain(prefs.rules.iter().map(|rule| ("rule", rule.to_text())))
     .map(|(key, value)| format!("{key}={value}\n"))
     .collect()
 }
@@ -227,7 +264,11 @@ mod tests {
                         pass_clicks: true,
                     },
                     english: true,
+                    rules: ["a.exe|25|-|-", "b=1.exe|-|f|32"].iter().filter_map(|r| Rule::parse(r)).collect(),
+                    alert: Alert { on: true, load: 25, minutes: 15, memory: true, memory_percent: 95, startup: false },
+                    quick: true,
                 };
+                assert_eq!(prefs.rules.len(), 2);
                 save(&file, &prefs).unwrap();
                 assert_eq!(load(&file), prefs);
             }
@@ -239,6 +280,8 @@ mod tests {
         let broken = "width=-5\nheight=NaN\nsort=???\ndescending=2\nmode\n\0\u{1}=x";
         assert_eq!(parse(broken), Prefs::default());
         assert_eq!(parse("overlay_place=2147483647,0\noverlay=да\noverlay_size=7\noverlay_transparency=100"), Prefs::default());
+        assert_eq!(parse("rule=???\nalert=да\nalert_load=1\nalert_minutes=0\nalert_memory=1\nalert_memory_percent=7\nalert_startup=\nquick_launches=x"), Prefs::default());
+        assert_eq!(parse("rule=a|5|-|-\nrule=A|9|-|-").rules.len(), 1);
         assert_eq!(parse("columns=???").columns, [SortBy::Name]);
         assert_eq!(parse("width=99999999\nheight=inf").size, Prefs::default().size);
     }

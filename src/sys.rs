@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::lang::{Text, say, tr};
+use crate::launches::Seen;
 use crate::load::Load;
 use crate::sign::Origin;
 
@@ -349,6 +350,27 @@ impl Collector {
         before.iter().zip(&self.core_times).map(|(a, b)| busy(a, b)).collect()
     }
 
+    /// Только кто сейчас работает, без нагрузки: для частых проверок.
+    pub fn list(&mut self) -> Result<Vec<Seen>, String> {
+        let filled = self.query()?;
+        let base = self.buffer.as_ptr().cast::<u8>();
+        let (mut list, mut offset) = (Vec::with_capacity(512), 0usize);
+        let before = std::mem::take(&mut self.previous);
+        while offset + size_of::<RawProcess>() <= filled {
+            // SAFETY: запись целиком лежит в заполненной ядром части буфера.
+            let raw = unsafe { base.add(offset).cast::<RawProcess>().read_unaligned() };
+            let key = ProcKey { pid: raw.pid as u32, created: raw.create_time };
+            let name = before.get(&key).map_or_else(|| read_name(&raw), |p| Arc::clone(&p.name));
+            self.previous.insert(key, Previous { cpu_time: 0, io_bytes: 0, name: Arc::clone(&name) });
+            list.push(Seen { key, parent: raw.parent_pid as u32, name });
+            if raw.next_entry_offset == 0 {
+                break;
+            }
+            offset += raw.next_entry_offset as usize;
+        }
+        Ok(list)
+    }
+
     fn query(&mut self) -> Result<usize, String> {
         for _ in 0..8 {
             let bytes = self.buffer.len() * 8;
@@ -427,6 +449,9 @@ fn memory_status() -> (u64, u64) {
 }
 
 pub struct Handle(pub HANDLE);
+
+// SAFETY: дескриптор процесса или задания принадлежит всей программе, а не потоку.
+unsafe impl Send for Handle {}
 
 impl Handle {
     /// Открывает процесс и убеждается, что PID не достался другому процессу.

@@ -79,6 +79,16 @@ impl Icons {
         }
     }
 
+    /// Для картинок в описании: у выдуманного процесса значок настоящей программы.
+    #[cfg(test)]
+    pub fn pretend(&mut self, ctx: &egui::Context, id: IconId, path: &str) {
+        self.set_scale(1.0);
+        let generic = format!("{}\\System32\\imageres.dll", std::env::var("WINDIR").unwrap());
+        if let Some(image) = extract(path, 0, self.pixels).or_else(|| extract(&generic, GENERIC, self.pixels)) {
+            self.ready.insert(id, Some(ctx.load_texture("icon", image, TextureOptions::NEAREST)));
+        }
+    }
+
     pub fn receive(&mut self) {
         if let Some((_, icons)) = &self.worker {
             for (id, icon) in icons.try_iter() {
