@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpeci
 use crate::lang::{Text, say, tr};
 use crate::graphs::speed;
 use crate::icons::IconId;
+use crate::services::{self, SERVICES};
 use crate::sign::{self, Doubt, Origin};
 use crate::sys::{self, Handle, ProcKey, Process};
 use crate::{Action, App, CONNECTIONS, OPEN_LOCATION, icon, kill_button, model};
@@ -30,6 +31,8 @@ pub struct Info {
     command: Option<String>,
     user: Option<String>,
     admin: Option<bool>,
+    /// Какие службы Windows в нём работают.
+    services: Vec<String>,
 }
 
 pub struct Details {
@@ -172,7 +175,7 @@ impl Details {
             None => tr("загружаю…", "loading…").to_owned(),
             Some(info) => get(info).unwrap_or_else(|| tr("нет доступа", "no access").into()),
         };
-        vec![
+        let mut lines = vec![
             (tr("Файл", "File"), p.name.to_string()),
             ("PID", p.key.pid.to_string()),
             (tr("Расположение", "Location"), info(|i| i.path.clone())),
@@ -199,7 +202,11 @@ impl Details {
                     None => tr("видно только с правами администратора", "visible only to an administrator").into(),
                 },
             ),
-        ]
+        ];
+        if let Some(info) = self.info.as_ref().filter(|info| !info.services.is_empty()) {
+            lines.push((SERVICES.get(), info.services.join(", ")));
+        }
+        lines
     }
 }
 
@@ -231,13 +238,15 @@ fn with_pid(p: &Process) -> String {
 }
 
 fn collect(key: ProcKey) -> Info {
-    let Ok(handle) = Handle::open(key, 0) else { return Info::default() };
+    let services = services::inside(key.pid);
+    let Ok(handle) = Handle::open(key, 0) else { return Info { services, ..Info::default() } };
     let token = Token::open(&handle);
     Info {
         path: sys::image_path(key),
         command: command_line(&handle),
         user: token.as_ref().and_then(Token::user),
         admin: token.as_ref().and_then(Token::is_admin),
+        services,
     }
 }
 

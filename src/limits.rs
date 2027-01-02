@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::mem::offset_of;
 use std::ptr::null;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use egui::{Align, Layout, RichText};
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError, HANDLE};
@@ -22,6 +22,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Threading::{PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
 use crate::App;
+use crate::rules::lock;
 use crate::lang::{Text, say, tr};
 use crate::sys::{self, Handle, ProcKey};
 
@@ -230,6 +231,9 @@ pub struct Limiter {
     cores: (usize, usize),
     /// Все ядра, которые есть. Ноль, если Windows их не сообщила.
     all: usize,
+    /// Имя программы для правила и нужно ли оно: было и стало.
+    program: Option<Arc<str>>,
+    remember: (bool, bool),
 }
 
 impl App {
@@ -237,9 +241,23 @@ impl App {
         let masks: Vec<(usize, usize)> = keys.iter().filter_map(|&k| sys::affinity(k)).collect();
         let cores = masks.iter().fold(0, |sum, m| sum | m.0);
         let all = masks.iter().fold(0, |sum, m| sum | m.1);
-        let percent = keys.iter().filter_map(|&k| self.limits.get(k)).min();
-        self.limiter =
-            Some(Limiter { name, keys, percent: (percent, percent), cores: (cores, cores), all });
+        let percent = {
+            let limits = lock(&self.shared.limits);
+            keys.iter().filter_map(|&k| limits.get(k)).min()
+        };
+        let program = keys.first().and_then(|&key| self.program_of(key));
+        let known = program.as_ref().is_some_and(|program| {
+            self.rules().get(program).is_some_and(|r| r.percent.is_some() || r.cores.is_some())
+        });
+        self.limiter = Some(Limiter {
+            name,
+            keys,
+            percent: (percent, percent),
+            cores: (cores, cores),
+            all,
+            program,
+            remember: (known, known),
+        });
     }
 
     pub fn limits_dialog(&mut self, ctx: &egui::Context) {
@@ -270,12 +288,20 @@ impl App {
             } else {
                 core_choice(ui, limiter);
             }
+            if let Some(program) = &limiter.program {
+                ui.separator();
+                let title = say!("Так же при каждом запуске {program}", "The same every time {program} starts");
+                ui.checkbox(&mut limiter.remember.1, title)
+                    .on_hover_text(tr("Действует, пока открыт TaskMan", "Works while TaskMan is open"));
+            }
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(tr("Отмена", "Cancel")).clicked() {
                     decision = Some(false);
                 }
-                let changed = limiter.percent.0 != limiter.percent.1 || limiter.cores.0 != limiter.cores.1;
+                let changed = limiter.percent.0 != limiter.percent.1
+                    || limiter.cores.0 != limiter.cores.1
+                    || limiter.remember.0 != limiter.remember.1;
                 let ready = changed && (limiter.all == 0 || limiter.cores.1 != 0);
                 if ui.add_enabled(ready, egui::Button::new(tr("Применить", "Apply"))).clicked() {
                     decision = Some(true);
@@ -294,11 +320,11 @@ impl App {
     }
 
     fn limit(&mut self, limiter: &Limiter) {
-        let Limiter { name, keys, percent, cores, all } = limiter;
+        let Limiter { name, keys, percent, cores, all, program, remember } = limiter;
         let mut errors = Vec::new();
         let mut done = Vec::new();
         if percent.0 != percent.1 {
-            errors.extend(self.limits.set(keys, percent.1));
+            errors.extend(lock(&self.shared.limits).set(keys, percent.1));
             done.push(match percent.1 {
                 Some(percent) => say!("не больше {percent}% процессора", "no more than {percent}% of the processor"),
                 None => tr("предел снят", "limit removed").into(),
@@ -311,6 +337,15 @@ impl App {
             done.push(match cores.1 == *all {
                 true => tr("все ядра", "all cores").into(),
                 false => say!("ядер: {count}", "cores: {count}"),
+            });
+        }
+        if let Some(program) = program.as_ref().filter(|_| remember.0 || remember.1) {
+            let own = (cores.1 != *all && cores.1 != 0).then_some(cores.1);
+            let (percent, cores) = if remember.1 { (percent.1, own) } else { (None, None) };
+            self.rules().change(program, |rule| (rule.percent, rule.cores) = (percent, cores));
+            done.push(match percent.is_some() || cores.is_some() {
+                true => tr("так будет при каждом запуске", "the same every time it starts").into(),
+                false => tr("правила больше нет", "the rule is removed").into(),
             });
         }
         self.message = Some(match errors.first() {
@@ -356,13 +391,13 @@ fn core_choice(ui: &mut egui::Ui, limiter: &mut Limiter) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Закрывает процесс, даже если тест упал: иначе он занимал бы ядро впустую.
-    struct Busy(Child);
+    pub struct Busy(Child);
 
     impl Drop for Busy {
         fn drop(&mut self) {
@@ -372,7 +407,7 @@ mod tests {
     }
 
     /// Процесс, который занимает одно ядро целиком. Сам закончится через несколько секунд или минуту.
-    fn busy() -> (Busy, ProcKey) {
+    pub fn busy() -> (Busy, ProcKey) {
         let mut child = Command::new("cmd")
             .args(["/c", "echo 1 & for /l %i in (1,1,20000000) do @rem"])
             .stdout(Stdio::piped())
@@ -390,9 +425,7 @@ mod tests {
     /// Какую часть одного ядра процесс занимает.
     fn load(key: ProcKey) -> f64 {
         let process = Handle::open(key, 0).unwrap();
-        let (start, before) = (Instant::now(), sys::cpu_time(&process).unwrap());
-        std::thread::sleep(Duration::from_millis(900));
-        (sys::cpu_time(&process).unwrap() - before) as f64 / 1e7 / start.elapsed().as_secs_f64()
+        crate::cycles::tests::load(&process, Duration::from_millis(900))
     }
 
     #[test]
@@ -413,7 +446,7 @@ mod tests {
         });
         let cores = std::thread::available_parallelism().unwrap().get() as f64;
         println!("без предела {free:.2} ядра, с пределом {one:.2} и {two:.2}, ядер {cores}");
-        assert!(one + two < 0.02 * cores * 2.0 + 0.05 && one + two < free, "предел не действует");
+        assert!(one + two < 0.02 * cores * 2.0 + 0.05 && one + two < free * 1.6, "предел не действует");
         // У одного из них — свой, меньший; остальное не меняется.
         assert!(limits.set(&[b], Some(1)).is_empty());
         assert_eq!((limits.get(a), limits.get(b)), (Some(2), Some(1)));

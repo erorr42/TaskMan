@@ -1,7 +1,7 @@
 //! Нагрузка на диск, сеть и видеокарту, температура и частоты.
 //! Всё читается без прав администратора.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, channel};
@@ -26,8 +26,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
 use windows_sys::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER,
+    PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 use windows_sys::Win32::System::Power::{
     CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation,
@@ -120,6 +121,14 @@ impl Meter {
             net: self.net(seconds),
             gpu: self.gpu(seconds),
             cpu_clock: self.clock.read(),
+        }
+    }
+
+    /// Настоящая загрузка ядер за время до последнего `read`. `None`, если Windows её не считает.
+    pub fn cores(&self) -> Option<Vec<f32>> {
+        match &self.clock {
+            Clock::Ready(frequency) => frequency.cores(),
+            Clock::Opening(_) => None,
         }
     }
 
@@ -367,6 +376,9 @@ fn gpu_sensors(adapter: LUID) -> (Option<f32>, Option<f64>) {
 struct Frequency {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
+    /// Частота каждого ядра и его работа с учётом частоты. Одно на другое — доля времени, когда
+    /// ядро не спало. Обычная загрузка ядра у Windows бывает занижена.
+    cores: Option<[PDH_HCOUNTER; 2]>,
     /// Обычная частота, Гц.
     base: f64,
 }
@@ -399,11 +411,17 @@ impl Frequency {
             if PdhOpenQueryW(null(), 0, &mut query) != 0 {
                 return None;
             }
-            let mut opened = Self { query, counter, base };
+            let mut opened = Self { query, counter, cores: None, base };
             if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 {
                 return None;
             }
             opened.counter = counter;
+            let add = |name: &str| {
+                let path: Vec<u16> = format!("\\Processor Information(*)\\{name}").encode_utf16().chain([0]).collect();
+                let mut counter = null_mut();
+                (PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) == 0).then_some(counter)
+            };
+            opened.cores = add("% Processor Performance").zip(add("% Processor Utility")).map(Into::into);
             PdhCollectQueryData(query);
             Some(opened)
         }
@@ -421,6 +439,51 @@ impl Frequency {
             value.Anonymous.doubleValue
         };
         (percent > 0.0).then_some(self.base * percent / 100.0)
+    }
+
+    /// Загрузка каждого ядра с прошлого замера, 0..100. Сам замер делает `read`.
+    fn cores(&self) -> Option<Vec<f32>> {
+        let [speed, work] = self.cores?.map(by_core);
+        let (speed, work) = (speed?, work?);
+        let busy = |(core, speed): (&(u32, u32), &f64)| {
+            let work = work.get(core)?;
+            (*speed > 1.0).then(|| (work / speed * 100.0).clamp(0.0, 100.0) as f32)
+        };
+        // Хоть об одном ядре неизвестно — тогда нельзя верить и остальным.
+        speed.iter().map(busy).collect::<Option<Vec<f32>>>().filter(|cores| !cores.is_empty())
+    }
+}
+
+/// Значения счётчика по ядрам: номер узла и номер ядра в нём, как их называет Windows.
+fn by_core(counter: PDH_HCOUNTER) -> Option<BTreeMap<(u32, u32), f64>> {
+    /// PDH_FMT_NOCAP100: при ускорении значения больше ста.
+    const NO_CAP: u32 = 0x8000;
+    const FORMAT: u32 = PDH_FMT_DOUBLE | NO_CAP;
+    let (mut size, mut count) = (0, 0);
+    // SAFETY: без буфера функция только сообщает нужный размер.
+    let code = unsafe { PdhGetFormattedCounterArrayW(counter, FORMAT, &mut size, &mut count, null_mut()) };
+    if code != PDH_MORE_DATA {
+        return None;
+    }
+    // u64, чтобы буфер был выровнен как требует структура.
+    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+    let items = buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    // SAFETY: размер настоящий; имена лежат в этом же буфере и завершены нулём.
+    unsafe {
+        if PdhGetFormattedCounterArrayW(counter, FORMAT, &mut size, &mut count, items) != 0 {
+            return None;
+        }
+        let mut result = BTreeMap::new();
+        for item in std::slice::from_raw_parts(items, count as usize) {
+            let length = (0..).take_while(|&i| *item.szName.add(i) != 0).count();
+            let name = String::from_utf16_lossy(std::slice::from_raw_parts(item.szName, length));
+            // Кроме ядер там есть «_Total» и «0,_Total».
+            let parts = name.split_once(',').and_then(|(node, core)| Some((node.parse().ok()?, core.parse().ok()?)));
+            if let Some(core) = parts {
+                result.insert(core, item.FmtValue.Anonymous.doubleValue);
+            }
+        }
+        Some(result)
     }
 }
 
@@ -442,7 +505,7 @@ impl Clock {
     }
 }
 
-fn base_clock() -> Option<f64> {
+pub fn base_clock() -> Option<f64> {
     // Место для самого большого числа потоков в одной группе процессоров.
     let mut list = [PROCESSOR_POWER_INFORMATION::default(); 64];
     let size = size_of_val(&list) as u32;
@@ -510,6 +573,32 @@ mod tests {
         let clock = frequency.read().unwrap();
         println!("{:.2} ГГц", clock / 1e9);
         assert!((1e8..1e10).contains(&clock), "{clock}");
+    }
+
+    /// Три программы, каждая занимает своё ядро целиком.
+    #[test]
+    fn sees_which_cores_are_busy() {
+        use crate::limits::tests::busy;
+        let Some(frequency) = Frequency::open() else { return };
+        let all = std::thread::available_parallelism().unwrap().get().min(64);
+        let chosen = [0, all / 2, all - 1];
+        let programs = chosen.map(|core| {
+            let (program, key) = busy();
+            crate::sys::set_affinity(key, 1 << core).unwrap();
+            program
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        frequency.read();
+        std::thread::sleep(Duration::from_millis(700));
+        frequency.read();
+        // На виртуальной машине этих счётчиков может не быть.
+        let Some(cores) = frequency.cores() else { return };
+        drop(programs);
+        println!("{cores:.0?}");
+        assert_eq!(cores.len(), all);
+        for core in chosen {
+            assert!(cores[core] > 80.0, "{core}: {cores:?}");
+        }
     }
 
     #[test]

@@ -4,14 +4,19 @@ mod admin;
 mod archive;
 mod autostart;
 mod crash;
+mod cycles;
 mod details;
+mod doctor;
 mod export;
 mod feed;
 mod frames;
+mod game;
 mod graphs;
+mod guard;
 mod icons;
 mod journal;
 mod lang;
+mod launches;
 mod limits;
 mod load;
 mod locks;
@@ -22,7 +27,9 @@ mod network;
 mod overlay;
 mod prefs;
 mod raster;
+mod rules;
 mod run;
+mod services;
 mod shell;
 mod shortcut;
 mod sign;
@@ -34,6 +41,7 @@ mod tasks;
 mod title;
 mod traffic;
 mod tray;
+mod update;
 mod window;
 
 use std::cell::RefCell;
@@ -54,7 +62,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 
+use doctor::{Doctor, WHY_SLOW};
 use feed::{Input, Output, feed};
+use game::GameMode;
 use graphs::{Graphs, speed};
 use journal::{History, Journal};
 use limits::{LIMIT, Limiter, Limits};
@@ -67,12 +77,18 @@ use names::Names;
 use network::Network;
 use overlay::Overlay;
 use prefs::Prefs;
+use launches::Launches;
+use rules::{MemoryWatch, RULES, Rules, Watch, lock};
+use services::{SERVICES, Services};
 use sign::Origins;
 use sys::{Collector, ProcKey, Process, Snapshot, Status};
 use tabs::Tab;
 use traffic::Traffic;
 use tray::Tray;
+use update::Update;
 
+/// Откуда узнавать о новых версиях.
+const REPO: &str = "erorr42/TaskMan";
 const INTERVAL: Duration = Duration::from_secs(1);
 const ACCENT: Color32 = Color32::from_rgb(56, 142, 222);
 const HEAT_COLOR: Color32 = Color32::from_rgb(240, 130, 20);
@@ -141,6 +157,7 @@ fn main() -> ExitCode {
     let log = prefs::path().map(|file| file.with_file_name("crash.log"));
     crash::watch("TaskMan", log, || {
         limits::lift();
+        game::lift();
         traffic::stop();
     });
     match work() {
@@ -167,6 +184,8 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
     let saved = file.as_deref().map(prefs::load).unwrap_or_default();
     lang::set_english(saved.english);
     let Some(_only) = single::claim(is_admin) else { return Ok(()) };
+    // Замороженное прошлой копией просыпается, даже если она упала.
+    game::recover();
     let mut app = App::new(ctx.clone(), Arc::clone(&hwnd), Arc::clone(&tray));
     app.use_prefs(&saved);
     app.is_admin = is_admin;
@@ -178,6 +197,7 @@ fn work() -> Result<(), Box<dyn std::error::Error>> {
         let app = Rc::clone(&app);
         move |(size, maximized): window::Shape| {
             traffic::stop();
+            game::lift();
             journal.lock().unwrap_or_else(PoisonError::into_inner).save(true);
             // Занято, только если Windows выключается посреди кадра: тогда останутся прежние настройки.
             if let (Some(file), Ok(app)) = (&file, app.try_borrow()) {
@@ -271,6 +291,7 @@ fn collect(
     let mut meter = Meter::new();
     let mut traffic = Traffic::start().ok();
     let mut wait = Duration::from_millis(250);
+    let (mut watch, mut memory, mut sampled) = (Watch::default(), MemoryWatch::default(), Instant::now());
     loop {
         match wake.recv_timeout(wait) {
             Ok(()) => std::thread::sleep(Duration::from_millis(250)),
@@ -282,7 +303,13 @@ fn collect(
         let mut fps = None;
         let mut sample = collector.sample().map(|snapshot| Snapshot { load, ..snapshot });
         if let Ok(snapshot) = &mut sample {
+            if let Some(cores) = meter.cores().filter(|cores| cores.len() == snapshot.cores.len()) {
+                snapshot.cpu = cores.iter().sum::<f32>() / cores.len() as f32;
+                snapshot.cores = cores;
+            }
             meter.gpu_by_process(&mut snapshot.processes);
+            launches::take(&shared, &snapshot.processes);
+            lock(&shared.rules).apply(&snapshot.processes, &shared.limits);
             if let Some(traffic) = &mut traffic {
                 traffic.split(&mut snapshot.processes);
                 traffic.watch_frames(shared.overlay.wants_fps());
@@ -308,7 +335,21 @@ fn collect(
         {
             let _ = tray.set(new);
         }
+        let over = sample.as_ref().ok().and_then(|snapshot| lock(&shared.game).tick(&snapshot.processes));
+        if let (Some(tray), Some(title)) = (tray.get(), over) {
+            let (title, text) = game::notice(&title);
+            tray.notify(title, text);
+        }
         if let (Some(tray), Ok(snapshot)) = (tray.get(), &sample) {
+            let alert = lock(&shared.rules).alert.clone();
+            let passed = std::mem::replace(&mut sampled, Instant::now()).elapsed().as_secs_f32();
+            for (name, load) in watch.step(&snapshot.processes, &alert, passed) {
+                let (title, text) = rules::notice(&name, load, &alert);
+                tray.notify(title, text);
+            }
+            if let Some((title, text)) = memory.step(snapshot, &alert, passed) {
+                tray.notify(title, text);
+            }
             tray.update(snapshot);
         }
         if let Ok(snapshot) = &sample
@@ -335,6 +376,14 @@ struct Shared {
     want_hung: Arc<AtomicBool>,
     journal: Arc<Mutex<Journal>>,
     overlay: Arc<Overlay>,
+    rules: Arc<Mutex<Rules>>,
+    limits: Arc<Mutex<Limits>>,
+    launches: Arc<Mutex<Launches>>,
+    game: Arc<Mutex<GameMode>>,
+    /// За запусками следит отдельный поток, пять раз в секунду.
+    quick: Arc<AtomicBool>,
+    /// Новые записи автозагрузки, о которых сообщили в этот раз.
+    fresh: Arc<Mutex<HashSet<String>>>,
 }
 
 struct Confirm {
@@ -354,10 +403,15 @@ enum Action {
     Details(ProcKey),
     /// Показать, что эти процессы делают в сети.
     Connections(String, Vec<ProcKey>),
+    /// Показать службы, которые работают в этих процессах.
+    Services(String, Vec<ProcKey>),
     Priority(ProcKey, u32, &'static str),
+    /// Запомнить нынешний приоритет для этой программы или забыть его.
+    Always(ProcKey, bool),
     Limit(String, Vec<ProcKey>),
     Toggle(ProcKey),
     ToggleGroup(Arc<str>),
+    SelectGroup(Arc<str>),
     /// `true` — остановить, `false` — пустить дальше.
     Freeze(String, Vec<ProcKey>, bool),
     Select(ProcKey),
@@ -399,6 +453,12 @@ struct App {
     collapsed: HashSet<ProcKey>,
     expanded: HashSet<Arc<str>>,
     selected: Option<ProcKey>,
+    /// Выделена строка группы. Процесс тогда не выделен.
+    selected_group: Option<Arc<str>>,
+    /// Строка, до которой нужно прокрутить список.
+    scroll_to: Option<usize>,
+    /// Сколько строк помещается в окне.
+    page: usize,
     path: Option<String>,
     confirm: Option<Confirm>,
     message: Option<(bool, String)>,
@@ -406,11 +466,16 @@ struct App {
     names: Names,
     origins: Origins,
     network: Network,
-    /// Ошибки из фоновых потоков.
+    services: Services,
     /// Чем закончились дела в фоне.
     answers: (Sender<Answer>, Receiver<Answer>),
-    limits: Limits,
     limiter: Option<Limiter>,
+    update: Update,
+    /// Открыто окошко с правилами.
+    show_rules: bool,
+    doctor: Doctor,
+    /// Открытое окошко игрового режима.
+    game: Option<game::Dialog>,
     run: Option<run::Run>,
     last_command: String,
     /// Программа запущена с правами администратора.
@@ -436,6 +501,7 @@ impl App {
         let window = Arc::clone(&hwnd);
         let shared = Shared::default();
         let collected = shared.clone();
+        guard::start(shared.clone(), Arc::clone(&tray));
         std::thread::spawn(move || collect(ctx, window, tray, collected, out, wake_rx));
         Self {
             shared,
@@ -477,6 +543,9 @@ impl App {
             collapsed: HashSet::new(),
             expanded: HashSet::new(),
             selected: None,
+            selected_group: None,
+            scroll_to: None,
+            page: 1,
             path: None,
             confirm: None,
             message: None,
@@ -484,9 +553,13 @@ impl App {
             names: Names::default(),
             origins: Origins::default(),
             network: Network::default(),
+            services: Services::default(),
             answers: channel(),
-            limits: Limits::default(),
             limiter: None,
+            update: Update::new(REPO),
+            show_rules: false,
+            doctor: Doctor::default(),
+            game: None,
             run: None,
             last_command: String::new(),
             is_admin: false,
@@ -515,6 +588,13 @@ impl App {
         self.shared.overlay.set_look(prefs.overlay_look.clone());
         self.shared.overlay.set(prefs.overlay);
         lang::set_english(prefs.english);
+        {
+            let mut rules = self.rules();
+            rules.list.clone_from(&prefs.rules);
+            rules.alert = prefs.alert.clone();
+        }
+        launches::set_quick(&self.shared, prefs.quick);
+        lock(&self.shared.game).choices = prefs.game.iter().cloned().collect();
         self.dirty = true;
     }
 
@@ -541,6 +621,10 @@ impl App {
     }
 
     fn prefs(&self, size: [f64; 2]) -> Prefs {
+        let (rules, alert) = {
+            let rules = self.rules();
+            (rules.list.clone(), rules.alert.clone())
+        };
         Prefs {
             size,
             maximized: false,
@@ -556,6 +640,14 @@ impl App {
             overlay_place: self.shared.overlay.place(),
             overlay_look: self.shared.overlay.look(),
             english: lang::is_english(),
+            rules,
+            alert,
+            quick: self.shared.quick.load(Ordering::Relaxed),
+            game: {
+                let mut choices: Vec<_> = lock(&self.shared.game).choices.iter().map(|(p, c)| (Arc::clone(p), *c)).collect();
+                choices.sort_by(|a, b| a.0.cmp(&b.0));
+                choices
+            },
         }
     }
 
@@ -581,9 +673,13 @@ impl App {
                     let wanted = self.columns.contains(&SortBy::Signature);
                     self.origins.update(ctx, &snapshot.processes, wanted);
                     self.origins.apply(&mut snapshot.processes);
+                    self.doctor.add(&snapshot);
                     self.snapshot = snapshot;
                     if self.tab == Tab::Network {
                         self.network.refresh();
+                    }
+                    if self.tab == Tab::Services {
+                        self.services.refresh(ctx);
                     }
                     self.learn_titles();
                     self.dirty = true;
@@ -592,6 +688,9 @@ impl App {
             }
         }
         self.receive_autostart();
+        if let Some(message) = self.services.receive().or_else(|| self.update.receive()) {
+            self.message = Some(message);
+        }
         self.icons.receive();
         if self.names.receive() {
             self.names.apply(&mut self.snapshot.processes);
@@ -623,6 +722,10 @@ impl App {
                     expanded: &self.expanded,
                 },
             );
+            // Группа могла закрыться, распасться или не пройти поиск.
+            if self.selected_group.as_ref().is_some_and(|name| !self.rows.groups.iter().any(|g| model::group_key(&g.total.name) == *name)) {
+                self.selected_group = None;
+            }
             self.motion.update(&self.rows, list, self.now);
         }
     }
@@ -649,8 +752,14 @@ impl App {
             Action::Select(key) => {
                 if self.selected != Some(key) {
                     self.selected = Some(key);
+                    self.selected_group = None;
                     self.path = sys::image_path(key);
                 }
+            }
+            Action::SelectGroup(name) => {
+                self.selected = None;
+                self.path = None;
+                self.selected_group = Some(name);
             }
             Action::Toggle(key) => {
                 if !self.collapsed.remove(&key) {
@@ -659,6 +768,7 @@ impl App {
                 self.dirty = true;
             }
             Action::ToggleGroup(name) => {
+                self.selected_group = Some(Arc::clone(&name));
                 if self.expanded.remove(&name) {
                     // Выделение не должно оставаться на строке, которую уже не видно.
                     if self
@@ -669,6 +779,8 @@ impl App {
                         self.path = None;
                     }
                 } else {
+                    self.selected = None;
+                    self.path = None;
                     self.expanded.insert(name);
                 }
                 self.dirty = true;
@@ -710,6 +822,7 @@ impl App {
                 self.show_details = Some(key);
             }
             Action::Connections(name, keys) => self.show_connections(name, &keys),
+            Action::Services(name, keys) => self.show_services(name, &keys),
             Action::OpenLocation(key) => match sys::image_path(key) {
                 Some(path) => self.apply(Action::ShowFile(path)),
                 None => {
@@ -734,12 +847,20 @@ impl App {
                 self.dirty = true;
             }
             Action::Limit(name, keys) => self.open_limits(name, keys),
+            Action::Always(key, on) => self.remember_priority(key, on),
             Action::Priority(key, class, label) => {
                 let name = self.title_of(key);
                 self.message = Some(match sys::set_priority(key, class) {
                     Ok(()) => (true, say!("{name}: приоритет «{label}»", "{name}: priority set to {label}")),
                     Err(e) => (false, format!("{name}: {e}")),
                 });
+                // Выбор запоминается: значит, и дальше нужен новый приоритет, а не прежний.
+                if let Some(program) = self.program_of(key) {
+                    let mut rules = self.rules();
+                    if rules.get(&program).is_some_and(|rule| rule.priority.is_some()) {
+                        rules.change(&program, |rule| rule.priority = Some(class));
+                    }
+                }
             }
         }
     }
@@ -832,7 +953,8 @@ impl App {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text(tr("Поиск по имени или PID (Ctrl+F)", "Search by name or PID (Ctrl+F)"))
-                    .desired_width(280.0),
+                    // В узком окне иначе не поместились бы кнопки справа.
+                    .desired_width((ui.available_width() - 720.0).clamp(150.0, 280.0)),
             );
             if ui.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
                 search.request_focus();
@@ -850,14 +972,19 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = kill_button(tr("Завершить процесс", "End process"), self.selected.is_some());
-                if ui.add_enabled(self.selected.is_some(), button).clicked()
-                    && let Some(key) = self.selected
-                {
-                    self.apply(Action::Kill(key));
+                let ready = self.selected.is_some() || self.selected_group.is_some();
+                let button = kill_button(tr("Завершить процесс", "End process"), ready);
+                if ui.add_enabled(ready, button).clicked() {
+                    self.kill_selected();
                 }
                 if ui.button(run::START.get()).clicked() {
                     self.open_run();
+                }
+                if ui.button(RULES.get()).clicked() {
+                    self.show_rules = true;
+                }
+                if ui.button(WHY_SLOW.get()).clicked() {
+                    self.open_doctor();
                 }
             });
         });
@@ -877,6 +1004,14 @@ impl App {
                 if ui.add(egui::Button::new(other).small().frame_when_inactive(false)).clicked() {
                     self.set_language(ui.ctx(), !lang::is_english());
                 }
+                if let Some(page) = self.update.button(ui, false) {
+                    let answers = self.answers.0.clone();
+                    std::thread::spawn(move || {
+                        if let Some(code) = shell::execute(0, "", &page, "", "") {
+                            let _ = answers.send((false, sys::describe(code)));
+                        }
+                    });
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if let Some((ok, text)) = &self.message {
                         let visuals = ui.visuals();
@@ -895,6 +1030,7 @@ impl App {
 
     fn table(&mut self, ui: &mut Ui) {
         let mut action = None;
+        let rules = self.rules().list.clone();
         self.icons.set_scale(ui.ctx().pixels_per_point());
         let icons = &self.icons;
         let motion = &mut self.motion;
@@ -906,6 +1042,10 @@ impl App {
         let grouped = self.mode == Mode::Groups;
         let mem_total = self.snapshot.mem_total.max(1) as f32;
         let (selected, collapsed, expanded) = (self.selected, &self.collapsed, &self.expanded);
+        let selected_group = self.selected_group.as_ref();
+        let manager = services::manager(processes);
+        let scroll_to = self.scroll_to.take();
+        self.page = ((ui.available_height() - 24.0) / 30.0).max(1.0) as usize;
         let (sort, descending) = (self.sort, self.descending);
         let (columns, memory_percent) = (&self.columns, self.memory_percent);
         let mut choose_columns = false;
@@ -928,6 +1068,9 @@ impl App {
                 SortBy::Name => Column::remainder().at_least(MIN_NAME).clip(true),
                 _ => Column::exact(width(column)).clip(is_text(column)),
             });
+        }
+        if let Some(row) = scroll_to {
+            table = table.scroll_to_row(row, None);
         }
         table
             .header(24.0, |mut header| {
@@ -978,7 +1121,10 @@ impl App {
                         heat(p.gpu.unwrap_or(0.0) / 100.0),
                     ];
                     let [cpu_heat, memory_heat, gpu_heat] = motion.heat(id, targets, passed, moving);
-                    let is_selected = group.is_none() && selected == Some(p.key);
+                    let is_selected = match group {
+                        Some(_) => selected_group == Some(&model::group_key(&p.name)),
+                        None => selected == Some(p.key),
+                    };
                     line.set_selected(is_selected);
                     line.col(|ui| {
                         ui.multiply_opacity(opacity);
@@ -1100,6 +1246,13 @@ impl App {
                                 action = Some(Action::Connections(p.title.to_string(), keys.collect()));
                                 ui.close();
                             }
+                            let mut hosts = group.members.iter().map(|&i| &processes[i]).peekable();
+                            if hosts.peek().is_some_and(|p| services::is_host(p, manager))
+                                && ui.button(SERVICES.get()).clicked()
+                            {
+                                action = Some(Action::Services(p.title.to_string(), hosts.map(|p| p.key).collect()));
+                                ui.close();
+                            }
                             if ui.button(OPEN_LOCATION.get()).clicked() {
                                 action = Some(Action::OpenLocation(p.key));
                                 ui.close();
@@ -1119,6 +1272,10 @@ impl App {
                         }
                         if ui.button(CONNECTIONS.get()).clicked() {
                             action = Some(Action::Connections(p.title.to_string(), vec![p.key]));
+                            ui.close();
+                        }
+                        if services::is_host(p, manager) && ui.button(SERVICES.get()).clicked() {
+                            action = Some(Action::Services(p.title.to_string(), vec![p.key]));
                             ui.close();
                         }
                         ui.separator();
@@ -1157,6 +1314,13 @@ impl App {
                                     action = Some(Action::Priority(p.key, class, label));
                                     ui.close();
                                 }
+                            }
+                            ui.separator();
+                            let program = model::group_key(&p.name);
+                            let mut always = rules.iter().any(|r| r.program == program && r.priority.is_some());
+                            if ui.checkbox(&mut always, tr("При каждом запуске", "Every time it starts")).changed() {
+                                action = Some(Action::Always(p.key, always));
+                                ui.close();
                             }
                         });
                     });
@@ -1251,6 +1415,88 @@ impl App {
         self.moving = self.animate && focused;
     }
 
+    fn kill_selected(&mut self) {
+        if let Some(key) = self.selected {
+            self.apply(Action::Kill(key));
+        } else if let Some(group) = self.find_group() {
+            let list = &self.snapshot.processes;
+            let keys = group.members.iter().map(|&i| list[i].key).collect();
+            self.apply(Action::KillGroup(group.total.title.to_string(), keys));
+        }
+    }
+
+    fn find_group(&self) -> Option<&model::Group> {
+        let name = self.selected_group.as_ref()?;
+        self.rows.groups.iter().find(|g| model::group_key(&g.total.name) == *name)
+    }
+
+    /// Управление списком процессов с клавиатуры.
+    fn keys(&mut self, ctx: &egui::Context) {
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        if pressed(Key::Delete) {
+            self.kill_selected();
+            return;
+        }
+        let rows = &self.rows.rows;
+        let list = &self.snapshot.processes;
+        let key_of = |row: &model::Row| model::group_key(&self.rows.groups[row.index].total.name);
+        let at = rows.iter().position(|row| match row.is_group {
+            true => self.selected_group.as_ref() == Some(&key_of(row)),
+            false => self.selected == Some(list[row.index].key),
+        });
+        if let Some(at) = at {
+            let row = rows[at];
+            let is_open = match row.is_group {
+                true => self.expanded.contains(&key_of(&row)),
+                false => row.has_children && !self.collapsed.contains(&list[row.index].key),
+            };
+            let toggle = match row.is_group {
+                true => Action::ToggleGroup(key_of(&row)),
+                false => Action::Toggle(list[row.index].key),
+            };
+            if pressed(Key::Enter) {
+                self.apply(if row.is_group { toggle } else { Action::Details(list[row.index].key) });
+                return;
+            }
+            if pressed(Key::ArrowRight) && row.has_children && !is_open
+                || pressed(Key::ArrowLeft) && is_open
+            {
+                self.apply(toggle);
+                return;
+            }
+            // Из закрытой ветки или из процесса — к тому, внутри чего он лежит.
+            if pressed(Key::ArrowLeft) {
+                if let Some(up) = rows[..at].iter().rposition(|r| r.depth < row.depth) {
+                    self.select_row(up);
+                }
+                return;
+            }
+        }
+        let next = match at {
+            _ if pressed(Key::Home) => 0,
+            _ if pressed(Key::End) => usize::MAX,
+            None if pressed(Key::ArrowDown) || pressed(Key::ArrowUp) => 0,
+            Some(at) if pressed(Key::ArrowDown) => at + 1,
+            Some(at) if pressed(Key::ArrowUp) => at.saturating_sub(1),
+            at if pressed(Key::PageDown) => at.unwrap_or(0) + self.page,
+            at if pressed(Key::PageUp) => at.unwrap_or(0).saturating_sub(self.page),
+            _ => return,
+        };
+        if let Some(last) = rows.len().checked_sub(1) {
+            self.select_row(next.min(last));
+        }
+    }
+
+    fn select_row(&mut self, at: usize) {
+        let row = self.rows.rows[at];
+        self.message = None;
+        self.scroll_to = Some(at);
+        self.apply(match row.is_group {
+            true => Action::SelectGroup(model::group_key(&self.rows.groups[row.index].total.name)),
+            false => Action::Select(self.snapshot.processes[row.index].key),
+        });
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.tick(&ctx);
@@ -1267,15 +1513,13 @@ impl App {
             && self.details.is_none()
             && self.run.is_none()
             && self.limiter.is_none()
+            && !self.show_rules
+            && !self.doctor.open
+            && self.game.is_none()
             && self.tab == Tab::Processes
             && !ctx.egui_wants_keyboard_input()
-            && let Some(key) = self.selected
         {
-            if ctx.input(|i| i.key_pressed(Key::Delete)) {
-                self.apply(Action::Kill(key));
-            } else if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                self.apply(Action::Details(key));
-            }
+            self.keys(&ctx);
         }
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(0.0);
         egui::Panel::top("tabs").frame(frame).show(ui, |ui| self.title_bar(ui));
@@ -1293,6 +1537,7 @@ impl App {
             match self.tab {
                 Tab::Processes => self.table(ui),
                 Tab::Network => self.network_tab(ui),
+                Tab::Services => self.services_tab(ui),
                 Tab::Autostart => self.autostart_tab(ui),
                 Tab::Locks => self.locks_tab(ui),
                 Tab::History => self.history_tab(ui),
@@ -1303,7 +1548,11 @@ impl App {
         }
         self.details_dialog(&ctx);
         self.confirm_dialog(&ctx);
+        self.service_dialog(&ctx);
         self.limits_dialog(&ctx);
+        self.rules_dialog(&ctx);
+        self.doctor_dialog(&ctx);
+        self.game_dialog(&ctx);
         self.run_dialog(&ctx);
         drop_hint(&ctx);
     }

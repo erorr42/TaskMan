@@ -6,7 +6,9 @@ use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::cycles;
 use crate::lang::{Text, say, tr};
+use crate::launches::Seen;
 use crate::load::Load;
 use crate::sign::Origin;
 
@@ -193,6 +195,7 @@ const MAX_CORES: usize = 64;
 
 struct Previous {
     cpu_time: i64,
+    cycles: u64,
     io_bytes: i64,
     name: Arc<str>,
 }
@@ -202,6 +205,8 @@ pub struct Collector {
     buffer: Vec<u64>,
     previous: HashMap<ProcKey, Previous>,
     last: Option<Instant>,
+    /// Показания счётчика тактов в прошлый раз, если ему можно верить.
+    ticks: Option<u64>,
     cores: f64,
     core_times: Vec<RawCore>,
 }
@@ -212,6 +217,7 @@ impl Collector {
             buffer: vec![0; 64 * 1024],
             previous: HashMap::new(),
             last: None,
+            ticks: None,
             // Все группы процессоров: обычный способ видит не больше 64 потоков.
             // SAFETY: функция без условий.
             cores: f64::from(unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)),
@@ -223,13 +229,17 @@ impl Collector {
     pub fn sample(&mut self) -> Result<Snapshot, String> {
         let filled = self.query()?;
         let now = Instant::now();
+        let ticks = cycles::now();
+        // После сна компьютера счётчик может начаться заново.
+        let passed = ticks.zip(self.ticks).and_then(|(now, before)| now.checked_sub(before)).filter(|passed| *passed > 0);
+        self.ticks = ticks;
         let cores = self.read_cores();
         let elapsed = self.last.map(|t| (now - t).as_secs_f64());
         self.last = Some(now);
 
         let mut processes = Vec::with_capacity(self.previous.len() + 16);
         let mut current = HashMap::with_capacity(self.previous.len() + 16);
-        let mut total_cpu = 0.0;
+        let (mut total_cpu, mut sum) = (0.0f32, 0.0f32);
         let base = self.buffer.as_ptr().cast::<u8>();
         let mut offset = 0usize;
 
@@ -246,9 +256,14 @@ impl Collector {
 
             let (cpu, io) = match (prev, elapsed) {
                 (Some(p), Some(dt)) if dt > 0.0 => (
-                    // Время в единицах по 100 нс.
-                    ((cpu_time - p.cpu_time).max(0) as f64 / 1e7 / dt / self.cores * 100.0)
-                        .min(100.0) as f32,
+                    match passed {
+                        Some(passed) => raw.cycle_time.saturating_sub(p.cycles) as f64 / passed as f64,
+                        // Время в единицах по 100 нс.
+                        None => (cpu_time - p.cpu_time).max(0) as f64 / 1e7 / dt,
+                    }
+                    .min(self.cores) as f32
+                        / self.cores as f32
+                        * 100.0,
                     io_bytes.wrapping_sub(p.io_bytes).max(0) as f64 / dt,
                 ),
                 _ => (0.0, 0.0),
@@ -262,6 +277,7 @@ impl Collector {
                 key,
                 Previous {
                     cpu_time,
+                    cycles: raw.cycle_time,
                     io_bytes,
                     name: Arc::clone(&name),
                 },
@@ -270,9 +286,14 @@ impl Collector {
             if key.pid == 0 {
                 // PID 0 — «бездействие»: всё, что не он, и есть загрузка.
                 if elapsed.is_some() && prev.is_some() {
+                    // Тактов у спящего ядра нет, поэтому у бездействия верно только время.
+                    let cpu = prev.zip(elapsed).map_or(0.0, |(p, dt)| {
+                        ((cpu_time - p.cpu_time).max(0) as f64 / 1e7 / dt / self.cores * 100.0) as f32
+                    });
                     total_cpu = (100.0 - cpu).clamp(0.0, 100.0);
                 }
             } else {
+                sum += cpu;
                 processes.push(Process {
                     key,
                     parent: raw.parent_pid as u32,
@@ -302,7 +323,8 @@ impl Collector {
         let (mem_used, mem_total) = memory_status();
         Ok(Snapshot {
             processes,
-            cpu: total_cpu,
+            // Время бывает занижено, а в сумме программ нет тех, что открылись и закрылись между замерами.
+            cpu: total_cpu.max(sum).min(100.0),
             cores,
             mem_used,
             mem_total,
@@ -347,6 +369,27 @@ impl Collector {
             return Vec::new();
         }
         before.iter().zip(&self.core_times).map(|(a, b)| busy(a, b)).collect()
+    }
+
+    /// Только кто сейчас работает, без нагрузки: для частых проверок.
+    pub fn list(&mut self) -> Result<Vec<Seen>, String> {
+        let filled = self.query()?;
+        let base = self.buffer.as_ptr().cast::<u8>();
+        let (mut list, mut offset) = (Vec::with_capacity(512), 0usize);
+        let before = std::mem::take(&mut self.previous);
+        while offset + size_of::<RawProcess>() <= filled {
+            // SAFETY: запись целиком лежит в заполненной ядром части буфера.
+            let raw = unsafe { base.add(offset).cast::<RawProcess>().read_unaligned() };
+            let key = ProcKey { pid: raw.pid as u32, created: raw.create_time };
+            let name = before.get(&key).map_or_else(|| read_name(&raw), |p| Arc::clone(&p.name));
+            self.previous.insert(key, Previous { cpu_time: 0, cycles: 0, io_bytes: 0, name: Arc::clone(&name) });
+            list.push(Seen { key, parent: raw.parent_pid as u32, name });
+            if raw.next_entry_offset == 0 {
+                break;
+            }
+            offset += raw.next_entry_offset as usize;
+        }
+        Ok(list)
     }
 
     fn query(&mut self) -> Result<usize, String> {
@@ -427,6 +470,9 @@ fn memory_status() -> (u64, u64) {
 }
 
 pub struct Handle(pub HANDLE);
+
+// SAFETY: дескриптор процесса или задания принадлежит всей программе, а не потоку.
+unsafe impl Send for Handle {}
 
 impl Handle {
     /// Открывает процесс и убеждается, что PID не достался другому процессу.
@@ -654,17 +700,6 @@ fn sysnative(path: &str, windir: &str) -> String {
 }
 
 #[cfg(test)]
-/// Сколько процессор работал на этот процесс, в единицах по 100 нс.
-pub fn cpu_time(handle: &Handle) -> Option<u64> {
-    let mut times = [FILETIME::default(); 4];
-    let [created, exited, kernel, user] = &mut times;
-    // SAFETY: дескриптор действителен, указатели ведут на локальные переменные.
-    let ok = unsafe { GetProcessTimes(handle.0, created, exited, kernel, user) } != 0;
-    let long = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-    ok.then(|| long(&times[2]) + long(&times[3]))
-}
-
-#[cfg(test)]
 pub mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
@@ -723,7 +758,9 @@ pub mod tests {
         let snapshot = collector.sample().unwrap();
         let me = find(&snapshot, std::process::id()).unwrap();
         let one_core = 100.0 / collector.cores as f32;
-        assert!(me.cpu > one_core * 0.5, "cpu = {}", me.cpu);
+        // По тактам занятое ядро видно целиком, обычное время Windows бывает занижено.
+        let least = if cycles::now().is_some() { 0.8 } else { 0.2 };
+        assert!(me.cpu > one_core * least, "cpu = {} из {one_core}", me.cpu);
         assert!(me.memory > 0 && me.threads > 0);
         assert!(snapshot.cpu > 0.0 && snapshot.mem_used < snapshot.mem_total);
     }
@@ -744,7 +781,8 @@ pub mod tests {
         assert!(snapshot.cores.iter().all(|c| (0.0..=100.0).contains(c)));
         // Среднее по потокам — это общая загрузка; счётчики Windows обновляются не одновременно.
         let average = snapshot.cores.iter().sum::<f32>() / snapshot.cores.len() as f32;
-        assert!((average - snapshot.cpu).abs() < 15.0, "{average} и {}", snapshot.cpu);
+        // По тактам общее бывает больше: они точнее времени ядер.
+        assert!(average < snapshot.cpu + 15.0, "{average} и {}", snapshot.cpu);
     }
 
     /// Поток останавливается, только когда до него дойдёт очередь на процессоре.

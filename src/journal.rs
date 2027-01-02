@@ -17,6 +17,7 @@ use crate::export::Format;
 use crate::graphs::{self, area, mark, mem_percent, speed};
 use crate::icons::IconId;
 use crate::lang::{Text, say, tr};
+use crate::launches::LAUNCHES;
 use crate::sys::{ProcKey, Process, Snapshot};
 use crate::{Action, App, OPEN_LOCATION, icon, number};
 
@@ -393,19 +394,38 @@ pub struct History {
     selected: Option<Arc<str>>,
     /// Что написать о ней внизу окна.
     pub path: Option<String>,
+    /// Вместо нагрузки показан журнал запусков.
+    pub launches: bool,
+    /// Что ищут в журнале и какая строка в нём выделена.
+    pub filter: String,
+    pub launch: Option<ProcKey>,
 }
 
 impl Default for History {
     fn default() -> Self {
-        Self { metric: Metric::Cpu, period: PERIODS[0].0, chosen: None, selected: None, path: None }
+        Self { metric: Metric::Cpu, period: PERIODS[0].0, chosen: None, selected: None, path: None, launches: false, filter: String::new(), launch: None }
     }
 }
 
 impl App {
     pub fn history_tab(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            let before = (self.history.launches, self.history.metric);
             for (metric, title, _) in METRICS {
-                ui.selectable_value(&mut self.history.metric, metric, title.get());
+                let on = !self.history.launches && self.history.metric == metric;
+                if ui.selectable_label(on, title.get()).clicked() {
+                    (self.history.launches, self.history.metric) = (false, metric);
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(self.history.launches, LAUNCHES.get()).clicked() {
+                self.history.launches = true;
+            }
+            if before.0 != self.history.launches {
+                self.history.path = None;
+            }
+            if self.history.launches {
+                return;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (period, title) in PERIODS.into_iter().rev() {
@@ -414,6 +434,9 @@ impl App {
             });
         });
         ui.add_space(4.0);
+        if self.history.launches {
+            return self.launches_view(ui);
+        }
 
         let History { metric, period, chosen, .. } = self.history;
         let journal = Arc::clone(&self.shared.journal);
